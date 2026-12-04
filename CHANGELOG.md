@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased - 2026-12-04
+
+- HF export: int8 q8 variant (hf_q8.py, variant=q8), CUDALM_ROPE_BASE and CUDALM_TRAIN_T for context extension, routing stats
+
 ## v0.1.0 - 2026-11-25
 
 - **Faster MoE training without the stash.** On LS4 (top-3, head dim 32) training went from 33.0k to 45.6k tok/s on a

@@ -5,7 +5,10 @@ Mirrors the cudalm forward (gpu_forward in cudalm.cu) in plain PyTorch:
   (half-split pairs), optional sliding window, optional output gate 2*sigmoid(x Wg); RMSNorm, SwiGLU FFN or top-k MoE
   with a selection-only router bias and raw softmax gates) -> RMSNorm -> tied lm head.
 fp32 is the reference path; it matches `cudalm logits` from the CPU build.
+q8 (config.q8, or from_pretrained(..., variant="q8") for model.q8.safetensors): weight-only int8 with one fp32 scale per
+output row (per token for the embedding / n-gram table); norms and the router stay fp32. Written by export/hf_q8.py.
 """
+import copy
 import math
 
 import torch
@@ -16,6 +19,31 @@ from transformers.cache_utils import DynamicCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .configuration_cudalm import CudalmConfig
+
+
+class Q8Linear(nn.Module):
+    def __init__(self, i, o, bias=False):
+        super().__init__()
+        self.register_buffer("weight", torch.zeros(o, i, dtype=torch.int8))
+        self.register_buffer("weight_scale", torch.ones(o, 1))
+
+    def deq(self, dt):
+        return self.weight.to(dt) * self.weight_scale.to(dt)
+
+    def forward(self, x):
+        return F.linear(x, self.deq(x.dtype))
+
+
+class Q8Embedding(Q8Linear):
+    def __init__(self, n, d):
+        super().__init__(d, n)
+
+    def forward(self, idx):
+        return self.weight[idx].to(self.weight_scale.dtype) * self.weight_scale[idx]
+
+
+def deq(m, dt):
+    return m.deq(dt) if isinstance(m, Q8Linear) else m.weight
 
 
 class CudalmRMSNorm(nn.Module):
@@ -42,11 +70,12 @@ class CudalmAttention(nn.Module):
         super().__init__()
         D, self.H, self.KV, self.hd, self.l = cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, l
         self.theta, self.vres = cfg.rope_theta, cfg.value_residual
-        self.q_proj = nn.Linear(D, self.H * self.hd, bias=False)
-        self.k_proj = nn.Linear(D, self.KV * self.hd, bias=False)
-        self.v_proj = nn.Linear(D, self.KV * self.hd, bias=False)
-        self.o_proj = nn.Linear(self.H * self.hd, D, bias=False)
-        self.gate_proj = nn.Linear(D, self.H * self.hd, bias=False) if cfg.attn_gate else None
+        Lin = Q8Linear if cfg.q8 else nn.Linear
+        self.q_proj = Lin(D, self.H * self.hd, bias=False)
+        self.k_proj = Lin(D, self.KV * self.hd, bias=False)
+        self.v_proj = Lin(D, self.KV * self.hd, bias=False)
+        self.o_proj = Lin(self.H * self.hd, D, bias=False)
+        self.gate_proj = Lin(D, self.H * self.hd, bias=False) if cfg.attn_gate else None
 
     def forward(self, x, pos, mask, cache, v0):
         B, n, _ = x.shape
@@ -70,10 +99,11 @@ class CudalmAttention(nn.Module):
 
 
 class CudalmMLP(nn.Module):
-    def __init__(self, D, Fi):
+    def __init__(self, D, Fi, q8=False):
         super().__init__()
-        self.gate_proj, self.up_proj = nn.Linear(D, Fi, bias=False), nn.Linear(D, Fi, bias=False)
-        self.down_proj = nn.Linear(Fi, D, bias=False)
+        Lin = Q8Linear if q8 else nn.Linear
+        self.gate_proj, self.up_proj = Lin(D, Fi, bias=False), Lin(D, Fi, bias=False)
+        self.down_proj = Lin(Fi, D, bias=False)
 
     def forward(self, x):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
@@ -87,11 +117,19 @@ class CudalmMoE(nn.Module):
         D, E, Fi = cfg.hidden_size, cfg.layer_num_experts[l], cfg.layer_intermediate_size[l]
         self.E, self.K, self.S = E, max(1, cfg.layer_top_k[l]), cfg.router_bias
         self.router = nn.Linear(D, E, bias=False)
-        self.experts_gate = nn.Parameter(torch.empty(E, Fi, D))
-        self.experts_up = nn.Parameter(torch.empty(E, Fi, D))
-        self.experts_down = nn.Parameter(torch.empty(E, D, Fi))
+        self.q8 = cfg.q8
+        for nm, shp in (("experts_gate", (E, Fi, D)), ("experts_up", (E, Fi, D)), ("experts_down", (E, D, Fi))):
+            if self.q8:
+                self.register_buffer(nm, torch.zeros(shp, dtype=torch.int8))
+                self.register_buffer(nm + "_scale", torch.ones(*shp[:2], 1))
+            else:
+                setattr(self, nm, nn.Parameter(torch.empty(shp)))
         if self.S:
             self.register_buffer("router_bias", torch.zeros(self.S, E))
+
+    def ew(self, nm, j, dt):
+        w = getattr(self, nm)[j]
+        return w.to(dt) * getattr(self, nm + "_scale")[j].to(dt) if self.q8 else w
 
     def forward(self, x):
         B, n, D = x.shape
@@ -108,8 +146,8 @@ class CudalmMoE(nn.Module):
                 idx = (e == j).nonzero()[:, 0]
                 if idx.numel():
                     h = xf[idx]
-                    y = F.linear(F.silu(F.linear(h, self.experts_gate[j])) * F.linear(h, self.experts_up[j]),
-                                 self.experts_down[j])
+                    y = F.linear(F.silu(F.linear(h, self.ew("experts_gate", j, h.dtype))) *
+                                 F.linear(h, self.ew("experts_up", j, h.dtype)), self.ew("experts_down", j, h.dtype))
                     out.index_add_(0, idx, y * w[idx].to(y.dtype))
         return out.view(B, n, D)
 
@@ -124,9 +162,10 @@ class CudalmNGram(nn.Module):
         g, D = cfg.ngram, cfg.hidden_size
         self.tri = bool(g.get("tri"))
         self.R, self.order, self.gated = g["rows"] // (2 if self.tri else 1), g["order"], g["gate"]
-        self.table = nn.Embedding(g["rows"], g["dim"])
-        self.proj = nn.Linear(g["dim"], D, bias=False)
-        self.key_proj = nn.Linear(g["dim"], D, bias=False) if self.gated else None
+        Lin = Q8Linear if cfg.q8 else nn.Linear
+        self.table = Q8Embedding(g["rows"], g["dim"]) if cfg.q8 else nn.Embedding(g["rows"], g["dim"])
+        self.proj = Lin(g["dim"], D, bias=False)
+        self.key_proj = Lin(g["dim"], D, bias=False) if self.gated else None
 
     def rows(self, ids, pos, o):                          # ids [B,m] history incl. the n current ids, pos [B,n]
         n = pos.shape[1]
@@ -139,9 +178,10 @@ class CudalmNGram(nn.Module):
         return h % self.R, pos >= o - 1
 
     def forward(self, h, ids, pos):
-        dt = self.table.weight.dtype
         row, ok = self.rows(ids, pos, self.order)
-        e = self.table(row) * ok[..., None].to(dt)
+        e = self.table(row)
+        dt = e.dtype
+        e = e * ok[..., None].to(dt)
         if self.tri:
             row, ok = self.rows(ids, pos, self.order + 1)
             e = e + self.table(row + self.R) * ok[..., None].to(dt)
@@ -162,7 +202,7 @@ class CudalmLayer(nn.Module):
         self.input_layernorm = CudalmRMSNorm(D, cfg.rms_norm_eps)
         self.self_attn = CudalmAttention(cfg, l)
         self.post_attention_layernorm = CudalmRMSNorm(D, cfg.rms_norm_eps)
-        self.mlp = CudalmMoE(cfg, l) if cfg.layer_ffn[l] == "moe" else CudalmMLP(D, cfg.layer_intermediate_size[l])
+        self.mlp = CudalmMoE(cfg, l) if cfg.layer_ffn[l] == "moe" else CudalmMLP(D, cfg.layer_intermediate_size[l], cfg.q8)
 
     def forward(self, h, pos, mask, cache, v0):
         a, v0 = self.self_attn(self.input_layernorm(h), pos, mask, cache, v0)
@@ -181,7 +221,7 @@ class CudalmPreTrainedModel(PreTrainedModel):
             nn.init.normal_(m.weight, std=0.02)
         elif isinstance(m, CudalmRMSNorm):
             nn.init.ones_(m.weight)
-        elif isinstance(m, CudalmMoE):
+        elif isinstance(m, CudalmMoE) and not m.q8:
             for p in (m.experts_gate, m.experts_up, m.experts_down):
                 nn.init.normal_(p, std=0.02)
 
@@ -189,7 +229,7 @@ class CudalmPreTrainedModel(PreTrainedModel):
 class CudalmModel(CudalmPreTrainedModel):
     def __init__(self, cfg):
         super().__init__(cfg)
-        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.embed_tokens = (Q8Embedding if cfg.q8 else nn.Embedding)(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList([CudalmLayer(cfg, l) for l in range(cfg.num_hidden_layers)])
         self.norm = CudalmRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.ngram = CudalmNGram(cfg) if cfg.ngram else None
@@ -232,6 +272,8 @@ class CudalmModel(CudalmPreTrainedModel):
             mw = base if not w else base & ((kpos[:, past:, None] - kpos[:, None, :]) < w)
             masks[w] = (mw | diag)[:, None]
         h = self.embed_tokens(input_ids)
+        if self.config.q8:
+            h = h.to(self.norm.weight.dtype)
         v0 = None
         for l, layer in enumerate(self.layers):
             if self.ngram is not None and l == self.config.ngram["layer"]:
@@ -245,6 +287,16 @@ class CudalmForCausalLM(CudalmPreTrainedModel, GenerationMixin):
         super().__init__(cfg)
         self.model = CudalmModel(cfg)
         self.post_init()
+
+    @classmethod
+    def from_pretrained(cls, *a, **kw):
+        if kw.get("variant") == "q8":                     # the int8 layout must exist before the weights load
+            cfg = kw.get("config")
+            cfg = copy.deepcopy(cfg) if isinstance(cfg, CudalmConfig) else CudalmConfig.from_pretrained(a[0], **{
+                k: kw[k] for k in ("cache_dir", "revision", "token", "local_files_only") if k in kw})
+            cfg.q8 = True
+            kw["config"] = cfg
+        return super().from_pretrained(*a, **kw)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -260,7 +312,7 @@ class CudalmForCausalLM(CudalmPreTrainedModel, GenerationMixin):
         h, past_key_values = self.model(input_ids, attention_mask, position_ids, past_key_values, use_cache)
         if logits_to_keep:
             h = h[:, -logits_to_keep:]
-        logits = F.linear(h, self.model.embed_tokens.weight)
+        logits = F.linear(h, deq(self.model.embed_tokens, h.dtype))
         loss = None
         if labels is not None:
             loss = F.cross_entropy(logits[:, :-1].float().reshape(-1, logits.shape[-1]), labels[:, 1:].reshape(-1),

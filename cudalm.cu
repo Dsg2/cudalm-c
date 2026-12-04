@@ -422,6 +422,7 @@ static void cfg_from_hdr(Cfg*c,const int*h,int ver){
     c->tmpl=ver>=2?h[8]:0; c->n_mtp=ver>=3?h[9]:0; c->n_exp=ver>=4?h[10]:0;
     c->win=ver>=5?h[11]:0; c->full_every=ver>=5?h[12]:0;
     c->pool=ver>=6?h[13]:0; c->rope_base=10000.0f; c->mod=ver>=7;
+    { const char*e=getenv("CUDALM_ROPE_BASE"); if(e&&atof(e)>0) c->rope_base=(float)atof(e); }
     for(int l=0;l<64;l++){ c->lt[l]=c->mod?h[14+l]:0; c->lE[l]=c->mod?h[78+l]:0; c->lF[l]=c->mod?h[142+l]:0; }
     cfg_derive(c); }
 /* defined below, next to the rest of the quantization code */
@@ -2492,6 +2493,9 @@ static int g_route_mode=0;              /* host copy; uploaded by cuda_init */
 static int g_t1old=0;                   /* CUDALM_TOP1_OLD=1: top-1 keeps its own fp32 path; default runs it as top-K with K=1 (bf16 fused experts, async counts) */
 static int g_topk=2;                    /* CUDALM_TOPK: experts routed per token (= max over layers) */
 static int g_topkL[64];                 /* CUDALM_TOPK_L: per-layer K (0 = g_topk) */
+static double g_trc[64*256]; static int g_trc_on=-1;
+static double g_rs[64*4], g_trs[64*2];   /* eval route stats per layer: tokens, sum top-1 p, sum gap p(K)-p(K+1), bias-flipped */   /* CUDALM_ROUTE_STATS: training-forward routing counts */
+static float g_mbias_lrs=1.0f; static int g_mbias_lr=0;  /* CUDALM_MOE_BIAS_LR=1: bias step x lr/peak lr */
 static float g_mbias_u=0.001f;          /* CUDALM_MOE_BIAS: aux-free balance step u (0 = off) */
 static float *g_mbiasH=0,*g_mbiasD=0;   /* selection-only router bias [L*E] */
 static int g_mbias_ld=0;                /* bias loaded from .t1: applied even when u=0 */
@@ -3816,7 +3820,7 @@ static float* mbias(int l){
 static void mbias_upd(int l,const int*cs,int ns,int E,float m){
     if(g_mbias_u<=0||!g_mbiasH) return;
     size_t ls=(size_t)mb_S()*gC.n_exp; float *b=g_mbiasH+(size_t)l*ls;
-    float u=g_mbias_u*LMUL(g_biaslm,g_biaslm_n,l);
+    float u=g_mbias_u*g_mbias_lrs*LMUL(g_biaslm,g_biaslm_n,l);
     for(int s=0;s<ns;s++) for(int e=0;e<E;e++){ float c=(float)cs[s*E+e];
         b[s*E+e]+=u*(g_mbias_p?(m-c)/m:(c<m?1.f:c>m?-1.f:0.f)); }
     /* pinned + async: a pageable cudaMemcpy here drained the GPU once per MoE layer. The host
@@ -4622,6 +4626,9 @@ static void moe_backward(const float*P,float*G,const Off*o,GA*a,int l,int N){
       float lm=LMUL(g_auxlm,g_auxlm_n,l);
       for(int e=0;e<E;e++) hc[e]=lm*(A*E*((float)(isP?ps[e]:cnt[e])*invKN)*invN
                                  +(g_moe_auxL>0?g_moe_auxL*E*((float)cnt[e]*invKN)*invN:0.f));
+      if(g_trc_on<0){ const char*v=getenv("CUDALM_ROUTE_STATS"); g_trc_on=v&&atoi(v); }
+      if(g_trc_on&&l<64){ int mx=0; for(int e=0;e<E;e++){ g_trc[l*256+e]+=cnt[e]; if(cnt[e]>mx) mx=cnt[e]; }
+          g_trs[l*2]+=(double)mx*E/((double)K*N); g_trs[l*2+1]+=1; }
       ck(cudaMemcpyAsync(a->d_cnt,hc,(size_t)E*4,cudaMemcpyHostToDevice,0),"cnt h2d");
       if(g_mbias_slot) mbias_upd(l,cs,K,E,(float)N/E); else mbias_upd(l,cnt,1,E,(float)K*N/E); }
     KL(k_router_bwd_topk,nblk(N,TPB),TPB)(a->rprobs[l],a->assign[l],a->d_gate,(const float*)a->d_cnt,
@@ -6911,10 +6918,12 @@ static size_t pm_start(PermSampler*pm,size_t idx){
     return (size_t)pm->perm[idx%pm->nw]*(size_t)pm->T;
 }
 
+/* CUDALM_ROPE_BASE (model config, saved in .bin.env): RoPE base for context extension; the header has no field */
+static float rope_base_of(const Cfg*c){ const char*e=getenv("CUDALM_ROPE_BASE"); return e&&atof(e)>0?(float)atof(e):c->rope_base; }
 static void rope_tables(const Cfg*c){
     int mp=c->T; float*rc=(float*)malloc((size_t)mp*c->half*4),*rs=(float*)malloc((size_t)mp*c->half*4);
     for(int t=0;t<mp;t++)for(int i=0;i<c->half;i++){
-        float inv=powf(c->rope_base,-(2.0f*i)/c->hd),aa=t*inv;
+        float inv=powf(rope_base_of(c),-(2.0f*i)/c->hd),aa=t*inv;
         rc[t*c->half+i]=cosf(aa); rs[t*c->half+i]=sinf(aa); }
     gRC=(float*)dmalloc((size_t)mp*c->half*4); gRS=(float*)dmalloc((size_t)mp*c->half*4);
     ck(cudaMemcpy(gRC,rc,(size_t)mp*c->half*4,cudaMemcpyHostToDevice),"rc");
@@ -7041,6 +7050,8 @@ static const EnvReg g_envreg[]={
  {"NGRAM_LRMULT","1","memory","engram: LR multiplier for memory params",0},
  {"CUDALM_NG_HOSTMAP","0","memory","1 = old host qsort for ngram keys (~15 ms/step)",0},
  {"CUDALM_ATTN_GATE","0","model","per-layer attention output gate (+L*D*D)",0},
+ {"CUDALM_ROPE_BASE","10000","model","RoPE base (raise when extending context, e.g. 50000 for 8k)",0},
+ {"CUDALM_TRAIN_T","","train","train at this context length; the saved model keeps it (context extension)",1},
  {"CUDALM_EMB_E","0","model","factorized embedding: V x E table + E x D projection (E < D; set at new)",0},
  {"CUDALM_VRES","0","model","value residual (ResFormer): layers >= 1 attend over (v_l + v_0)/2, no params",0},
  {"CUDALM_CANON","","model","Canon layers: A (after norm1), C (after norm2), AC (+L*4*D each)",0},
@@ -8721,6 +8732,9 @@ static void cmd_train(int argc,char**argv){
         printf("[cudalm train] preset vocab %d -> data vocab %d (embedding re-initialised,\n"
                "               %zu -> %zu params)\n", oldV, dataV, oldnp, newnp);
     }
+    { const char*e=getenv("CUDALM_TRAIN_T"); int t=e?atoi(e):0;
+      if(t>=16&&t!=c.T){ if(t%16){ fprintf(stderr,"[ctx] CUDALM_TRAIN_T must be a multiple of 16\n"); exit(1); }
+        printf("[ctx] context %d -> %d (RoPE base %.0f)\n",c.T,t,rope_base_of(&c)); c.T=t; } }
     c.eot=dataEot; c.tmpl=tmpl; cfg_derive(&c);
     /* Decided here, not with the rest of the masking setup below, because it
      * adds buffers to the arena and ga_new runs first. */
@@ -9154,6 +9168,7 @@ static void cmd_train(int argc,char**argv){
         if(lrs_on&&it>=(int)warmup&&(lrs_first||it%lrs_every==0)){ lrs_first=0; int sk=lrs_probe(it);
             if(sk){ if(save_every&&(it+sk-1)/save_every>(it-1)/save_every) save_due=1; it+=sk-1; continue; } }
         float cur=lr_at(it,iters,lr,warmup,g_wsd,g_wsd_decay)*g_lrmul;
+        if(g_mbias_lr&&lr>0) g_mbias_lrs=cur/lr;
         int ntrain=0; double lacc=0;
         if(acc==1){
             tok=tokb+(size_t)(it&1)*N; tgt=tgtb+(size_t)(it&1)*N; ck(cudaEventSynchronize(upev[it&1]),"upev");
@@ -9270,6 +9285,10 @@ static void cmd_train(int argc,char**argv){
     if(stop_it<iters) printf("[cudalm train] paused at iter %d of %d -> %s (resume by re-running)\n",stop_it,iters,mpath);
     else              printf("[cudalm train] done -> %s\n", mpath);
     st_write(stop_it<iters?"paused":"finished");
+    if(g_trc_on>0){ int E=gC.n_exp; printf("[route] training-forward tokens per expert, per layer (%% of layer)\n");
+        for(int l=0;l<gC.L&&l<64;l++){ double s=0,mx=0; int dead=0; for(int e=0;e<E;e++) s+=g_trc[l*256+e]; if(s<=0) continue;
+            printf("  L%-2d ",l); for(int e=0;e<E;e++){ double f=100.0*g_trc[l*256+e]/s; if(E<=16) printf("%5.1f ",f); if(f>mx)mx=f; if(f<10.0/E) dead++; }
+            printf("| max %.1f%% imbalance %.2fx dead %d | per-step max/avg %.2f\n",mx,mx*E/100.0,dead,g_trs[l*2+1]>0?g_trs[l*2]/g_trs[l*2+1]:0); } }
     if(g_sb_n) printf("[cudalm] MoE load max/avg per pass: mean %.2f recent %.2f max %.2f (%ld passes, %ld SB fallbacks)\n",g_sb_r/g_sb_n,g_sb_ema,g_sb_rmax,g_sb_n,g_sb_fb);
     if(g_sk_n[0]&&g_sk_n[1]) printf("[cudalm] MoE load max/avg by slot: slot0 %.2f  slot1+ %.2f\n",g_sk_r[0]/g_sk_n[0],g_sk_r[1]/g_sk_n[1]);
     if(g_rb_tot) printf("[cudalm] MoE rebalance moved %.2f%% of routed slots\n",100.0*g_rb_mv/g_rb_tot);
@@ -9651,6 +9670,16 @@ static void cmd_eval(int argc,char**argv){
             if(!lyT(&c,l)) continue; if(Kl>El) Kl=El;
             for(int k=0;k<Kl;k++){ int*off=a->hoff+((size_t)l*Km+k)*(E+1);
                 for(int x=0;x<El;x++){ ecount[(size_t)l*E+x] += off[x+1]-off[x]; if(!k) e0[(size_t)l*E+x] += off[x+1]-off[x]; } } }
+        if(g_trc_on<0){ const char*v=getenv("CUDALM_ROUTE_STATS"); g_trc_on=v&&atoi(v); }
+        if(E>0&&E<=64&&g_trc_on>0){ static float*hp=NULL; if(!hp) hp=(float*)malloc((size_t)N*E*4);
+          for(int l=0;l<c.L&&l<64;l++){ if(!lyT(&c,l)) continue; int Kl=(Km>1&&g_topkL[l]>0&&g_topkL[l]<Km)?g_topkL[l]:Km; if(Kl>=E) continue;
+            ck(cudaMemcpy(hp,a->rprobs[l],(size_t)N*E*4,cudaMemcpyDeviceToHost),"rs d2h");
+            const float*bb=(g_mbiasH&&(g_mbias_u>0||g_mbias_ld))?g_mbiasH+(size_t)l*mb_S()*gC.n_exp:NULL; int bs=g_mbias_slot?E:0;
+            for(int i=0;i<N;i++){ const float*q=hp+(size_t)i*E; unsigned long long m0=0,m1=0; float pk=0;
+              for(int k=0;k<=Kl;k++){ int be=-1; for(int e=0;e<E;e++) if(!(m0>>e&1)&&(be<0||q[e]>q[be])) be=e;
+                if(k==0) g_rs[l*4+1]+=q[be]; if(k==Kl-1) pk=q[be]; if(k==Kl){ g_rs[l*4+2]+=pk-q[be]; break; } m0|=1ull<<be; }
+              for(int k=0;k<Kl;k++){ int be=-1; float bv=-1e30f; for(int e=0;e<E;e++){ if(m1>>e&1) continue; float sc=q[e]+(bb?bb[k*bs+e]:0.f); if(sc>bv){bv=sc;be=e;} } m1|=1ull<<be; }
+              g_rs[l*4]+=1; if(m0!=m1) g_rs[l*4+3]+=1; } } }
         if((b+1)%10==0){ printf("  %d/%d batches\n",b+1,nb); fflush(stdout); }
     }
     if(ato){ fclose(ato); fclose(atf); printf("[eval] %zu windows scored -> %s\n",nat,getenv("CUDALM_EVAL_OUT")?getenv("CUDALM_EVAL_OUT"):wc?"evaldocs.tsv":"evalat.tsv"); }
@@ -9698,6 +9727,9 @@ static void cmd_eval(int argc,char**argv){
                 if(s>0&&mx*El/s>w0){ w0=mx*El/s; wl=l; } }
             printf("  top-1 slot only: worst imbalance %.2fx (L%d)\n",w0,wl); }
         free(e0);
+        if(g_trc_on>0) for(int l=0;l<c.L&&l<64;l++) if(g_rs[l*4]>0)
+            printf("  [route] L%-2d mean top-1 p %.3f (flat %.3f)  mean gap p(K)-p(K+1) %.4f  bias-flipped %.1f%%\n",l,
+                   g_rs[l*4+1]/g_rs[l*4],1.0/E,g_rs[l*4+2]/g_rs[l*4],100.0*g_rs[l*4+3]/g_rs[l*4]);
         if(worst>2.5 || deadtot>0)
             printf("  >> ROUTER IS UNBALANCED: raise MOE_AUX (currently %.3f) and restart from a checkpoint\n", MOE_AUX);
         else printf("  >> routing looks healthy\n");
@@ -11373,6 +11405,7 @@ int main(int argc,char**argv){
       { const char*ma=getenv("CUDALM_MOE_AUX"); if(ma){ float v=(float)atof(ma); if(v>=0.0f) g_moe_aux=v; printf("[moe] aux loss %.3f (CUDALM_MOE_AUX)\n",g_moe_aux); } }
       { const char*v;
         if((v=getenv("CUDALM_MOE_BIAS_P"))) g_mbias_p=atoi(v);
+    if((v=getenv("CUDALM_MOE_BIAS_LR"))) g_mbias_lr=atoi(v);
         if((v=getenv("CUDALM_MOE_BIAS_SLOT"))) g_mbias_slot=atoi(v);
         if((v=getenv("CUDALM_MOE_RCAP"))&&atof(v)>=1.0) g_moe_rcap=(float)atof(v);
         if(g_moe_rcap>0&&g_moe_capf<g_moe_rcap+0.05f) g_moe_capf=g_moe_rcap+0.05f; /* SB pads each expert to 16 */
