@@ -2,6 +2,13 @@
 
 ## Unreleased - 2026-12-04
 
+- **Deep side block (experimental, `CUDALM_DEEP=n`).** A thin n-layer transformer (`CUDALM_DEEP_D/_H/_KV/_F`, optionally
+  looped with `CUDALM_DEEP_LOOP`) reads the residual after layer `CUDALM_DEEP_READ` and adds its output into the input of
+  layer `CUDALM_DEEP_WRITE`. Options: per-token gate or ungated (`CUDALM_DEEP_GATE`), Wout init (`CUDALM_DEEP_WOUT`),
+  block LR multiplier, training-time stats, random pass count in training (`CUDALM_DEEP_LOOP_RAND`) and fixed passes
+  at eval (`CUDALM_DEEP_LOOP_K`), and `CUDALM_DEEP_OFF=1` for ablation evals. `cudalm deepcheck` checks its gradients
+  by finite differences. Unset, results are unchanged. In a ~100M screen the block beat an equal-width trunk but lost
+  to a deeper trunk of the same size, and the per-token gate tends to close; prefer `CUDALM_DEEP_GATE=0`.
 - HF export: int8 q8 variant (hf_q8.py, variant=q8), CUDALM_ROPE_BASE and CUDALM_TRAIN_T for context extension, routing stats
 
 ## v0.1.0 - 2026-11-25

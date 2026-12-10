@@ -158,7 +158,8 @@ static float *dzero(size_t n){ float *p=(float*)dmalloc(n*4); ck(cudaMemset(p,0,
  * Nth layer ignores the window and attends to the whole prefix (0 = never),
  * which restores exact long-range retrieval that pure SWA approximates. */
 typedef struct { int V,D,L,H,KV,F,T,hd,KD,half,eot,tmpl,n_mtp,n_exp,win,full_every,pool; float rope_base;
-                 int mod,lt[64],lE[64],lF[64]; int lp,lb,lmap[64]; } Cfg;   /* mod: TLM7 per-layer FFN (lt 0 dense/1 MoE/2 pool); lp/lb/lmap: CUDALM_LOOP */
+                 int mod,lt[64],lE[64],lF[64]; int lp,lb,lmap[64];
+                 int dL,dU,dd,dF,dH,dKV,dr,dw; } Cfg;   /* mod: TLM7 per-layer FFN (lt 0 dense/1 MoE/2 pool); lp/lb/lmap: CUDALM_LOOP */
 static void cfg_derive(Cfg*c){ c->hd=c->D/c->H; c->KD=c->KV*c->hd; c->half=c->hd/2; }
 /* fast attention kernels are instantiated for head dims 8/16/32/64 only; anything else is ~10x slower */
 static const char* hd_warn(const Cfg*c){
@@ -173,7 +174,7 @@ static int lyF(const Cfg*c,int l){ return c->mod?c->lF[l]:c->F; }
  * lp the physical one). Each repeat pass keeps its own norm gains, appended after all other params. */
 static int lyA(const Cfg*c,int v){ return c->lp&&v>c->lb&&c->lmap[v]<=c->lb; }   /* v is a repeat of an earlier layer */
 static size_t loop_xn(const Cfg*c){ size_t n=0; for(int v=0;v<c->L;v++) n+=lyA(c,v); return n*2*c->D; }
-static void loop_apply(Cfg*c){
+static void loop_apply0(Cfg*c){
     const char*s=getenv("CUDALM_LOOP"); int a,b,k;
     if(!s||!*s||!strcmp(s,"0")||c->lp) return;
     if(sscanf(s,"%d-%dx%d",&a,&b,&k)!=3||k<2||a<0||b<a||b>=c->L||c->L+(b-a+1)*(k-1)>64){
@@ -190,6 +191,35 @@ static unsigned char g_lskip[64]; static int g_lk_init=0; static int env_i(const
 static int loop_pass(const Cfg*c,int v){ int n=0; for(int u=0;u<v;u++) n+=c->lmap[u]==c->lmap[v]; return n; }
 static int loop_kmax(const Cfg*c){ int m=0; for(int v=0;v<c->L;v++){ int p=loop_pass(c,v); if(p>m) m=p; } return m+1; }
 static void loop_setk(const Cfg*c,int k){ g_lk_init=1; for(int v=0;v<64;v++) g_lskip[v]=c->lp&&k>0&&v<c->L&&loop_pass(c,v)>=k; }
+/* CUDALM_DEEP (22r): deep block. A thin dense transformer (dU unique layers run dL/dU times, width dd) reads the
+ * residual entering trunk layer dr+1 and adds g*y into the input of trunk layer dw (g = per-token sigmoid gate).
+ * Its params follow every other param: the sub-model (no embedding; its nf is the output norm), per-physical-layer
+ * attention gates, input norm (D), Win [D,dd], Wout [dd,D], gate vector (dd) + bias. Config comes from the env /
+ * .bin.env like CUDALM_LOOP. */
+typedef struct { size_t emb; size_t an1[64],wq[64],wk[64],wv[64],wo[64],an2[64],wr[64],w1[64],w3[64],w2[64];
+                 size_t nf; size_t mtp[16]; size_t deep; } Off;
+typedef struct { size_t wg,gin,win,wout,gv,gb,n; } DOff;
+static size_t calc_offsets(const Cfg*c, Off*o);
+static void deep_cfg(const Cfg*c,Cfg*d){
+    memset(d,0,sizeof *d); d->V=0; d->D=c->dd; d->L=c->dU; d->H=c->dH; d->KV=c->dKV; d->F=c->dF; d->T=c->T;
+    d->rope_base=c->rope_base; d->eot=c->eot; cfg_derive(d);
+    if(c->dL>c->dU){ int n=0; for(int r=0;r<c->dL/c->dU;r++) for(int l=0;l<c->dU;l++) d->lmap[n++]=l;
+        d->lp=c->dU; d->lb=c->dU-1; d->L=n; } }
+static size_t deep_layout(const Cfg*c,DOff*q){   /* offsets relative to the deep base */
+    Cfg d; deep_cfg(c,&d); Off o; size_t p=(calc_offsets(&d,&o)+3)&~(size_t)3, D=c->D, dd=c->dd;
+    q->wg=p; p+=(size_t)c->dU*dd*dd; q->gin=p; p+=D; q->win=p; p+=D*dd; q->wout=p; p+=dd*D; q->gv=p; p+=dd; q->gb=p; p+=4;
+    q->n=p; return p; }
+static void deep_apply(Cfg*c){
+    c->dL=env_i("CUDALM_DEEP",0); if(c->dL<=0){ c->dL=c->dU=0; return; }
+    c->dd=env_i("CUDALM_DEEP_D",256); c->dH=env_i("CUDALM_DEEP_H",c->dd/64>0?c->dd/64:1); c->dKV=env_i("CUDALM_DEEP_KV",1);
+    c->dF=env_i("CUDALM_DEEP_F",c->dd*5/2); int k=env_i("CUDALM_DEEP_LOOP",1); if(k<1) k=1;
+    c->dr=env_i("CUDALM_DEEP_READ",0); c->dw=env_i("CUDALM_DEEP_WRITE",c->dr+1);
+    if(c->dL%k||c->dL>64||c->dd%c->dH||c->dH%c->dKV||c->dr<0||c->dw<=c->dr||c->dw>=c->L||c->lp||c->mod||c->dF<=0){
+        fprintf(stderr,"CUDALM_DEEP: want DEEP<=64 divisible by DEEP_LOOP, DEEP_D %% DEEP_H == 0, DEEP_H %% DEEP_KV == 0,\n"
+                       "  0 <= DEEP_READ < DEEP_WRITE < L=%d, and no CUDALM_LOOP / per-layer layout\n",c->L); exit(1); }
+    c->dU=c->dL/k;
+    if(c->D/c->H!=c->dd/c->dH){ fprintf(stderr,"CUDALM_DEEP: head dim %d must equal the trunk's %d\n",c->dd/c->dH,c->D/c->H); exit(1); } }
+static void loop_apply(Cfg*c){ loop_apply0(c); deep_apply(c); }
 static int NPOOL(const Cfg*c){ int n=0; for(int l=0;l<c->L;l++) n+=lyT(c,l)==2; return n; }
 static int NSPARSE(const Cfg*c){ int n=0; for(int l=0;l<c->L;l++) n+=lyT(c,l)!=0; return n; }
 static int FXW(const Cfg*c){ int m=c->F; for(int l=0;l<c->L;l++) if(!lyT(c,l)&&lyF(c,l)>m) m=lyF(c,l); return m; }
@@ -258,8 +288,7 @@ static int shape_env(Cfg*c,char*err,size_t ne){
     if(c->L>64||c->D%c->H||c->H%c->KV||(c->D/c->H)&1){
         snprintf(err,ne,"bad shape D=%d L=%d H=%d KV=%d (need D%%H==0, H%%KV==0, even head dim, L<=64)",c->D,c->L,c->H,c->KV); return 0; }
     cfg_derive(c); return 1; }
-typedef struct { size_t emb; size_t an1[64],wq[64],wk[64],wv[64],wo[64],an2[64],wr[64],w1[64],w3[64],w2[64];
-                 size_t nf; size_t mtp[16]; } Off;
+
 /* Layout must match tinylm.c map_weights EXACTLY or checkpoints stop being
  * interchangeable between the CPU and CUDA builds. Note the router sits
  * BEFORE w1/w3/w2, and each expert e lives at w1[l]+e*D*F / w2[l]+e*F*D. */
@@ -281,6 +310,7 @@ static size_t calc_offsets(const Cfg*c, Off*o){
         for(int l=0;l<c->L;l++) if(lyT(c,l)==2){ o->w1[l]=p; o->w3[l]=p+B; o->w2[l]=p+2*B; }
         p+=3*B; }
     for(int l=0;l<c->L;l++) if(lyA(c,l)){ o->an1[l]=p; p+=D; o->an2[l]=p; p+=D; }
+    o->deep=0; if(c->dL){ DOff q; p=(p+3)&~(size_t)3; o->deep=p; p+=deep_layout(c,&q); }
     return p;
 }
 static size_t param_count(const Cfg*c){ Off o; return calc_offsets(c,&o); }
@@ -2858,7 +2888,7 @@ __global__ void k_clipmul(float*gs,float gn){ gs[0]=gn>1.0f?1.0f/gn:1.0f; gs[1]=
  * Muon owns every 2-D tensor in a layer block; the only non-matrices are the
  * two norm gains an1 (offset 0) and an2 (offset a2r). Embedding, final norm
  * and MTP heads stay on AdamW. */
-typedef struct { int on; size_t l0,per; int L,D; size_t a2r; } MuSkip;
+typedef struct { int on; size_t l0,per; int L,D; size_t a2r; size_t l0b,perb; int Lb,Db; size_t a2rb; } MuSkip;
 static const MuSkip MU_OFF={0,0,0,0,0,0};
 __device__ __forceinline__ int muon_owns(size_t i,size_t l0,size_t per,int L,int D,size_t a2r){
     if(i<l0) return 0;
@@ -2873,7 +2903,7 @@ __global__ void k_adamw(float*P,const float*G,bf16*M,bf16*V,size_t n,
                         float lr,float b1,float b2,float wd,float bc1,float bc2,
                         const float*lmul,size_t l0,size_t per,int L,MuSkip mu,const float*gs=NULL){
     size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return;
-    if(mu.on && muon_owns(i,mu.l0,mu.per,mu.L,mu.D,mu.a2r)) return;
+    if(mu.on && (muon_owns(i,mu.l0,mu.per,mu.L,mu.D,mu.a2r)||muon_owns(i,mu.l0b,mu.perb,mu.Lb,mu.Db,mu.a2rb))) return;
     float lp=lr;
     if(lmul && i>=l0){ size_t d=i-l0; if(d<(size_t)L*per) lp=lr*lmul[d/per]; }
     /* moments live in bf16 but every arithmetic step is fp32 -- only the STORE
@@ -3363,6 +3393,8 @@ static int g_attg=0, g_ng_layer=0, g_ng_gate=0, g_ng_tri=0;
 static int g_vres=-1; static float*g_dv0=NULL; static int g_dv0n=0;
 static int vres_on(void){ if(g_vres<0){ const char*e=getenv("CUDALM_VRES"); g_vres=e&&atoi(e)!=0; } return g_vres; }
 static float *g_Wg=0,*g_WgG=0; static bf16 *g_WgM=0,*g_WgV=0;
+static int g_agphys=0;   /* deep block: attention gates indexed by physical layer */
+#define AGL(l) (g_agphys&&gC.lp?gC.lmap[l]:(l))
 #ifndef CUDALM_CPU
 __global__ void k_agate_f(const float*att,float*s,float*o,size_t n){
     size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return;
@@ -6003,21 +6035,125 @@ static void rpre_bwd(const float*P,float*G,const Off*og,const Off*rd,GA*a,int l,
     g_abt(a->drt,P+rd->wr[l],g_rptmp,N,E,D);
     ck(cudaMemset(g_rpdx,0,n*4),"rpdx0");
     e_rmsb(g_rpu[l],P,rd->an2[l],g_rpr[l],g_rptmp,g_rpdx,g_rpG,0,N,D); kchk("rpre bwd",l); }
-static void gpu_forward(const float*P,const Off*o,GA*a,const int*tokG){
-    int N=a->N,D=gC.D,F=gC.F,KD=gC.KD;
-    const Off*rd=g_prd?g_prd:o;
-    g_fwd_id++; g_ds_on=g_dscale&&a->tr; g_ds_step+=g_ds_on;
-    KL(k_embed,nblk((size_t)N*D,TPB),TPB)(P,rd->emb,tokG,a->a_in[0],N,D); kchk("fwd embed",-1);
-    x1_docstart(tokG,N); ga_x1(a);
-    if(g_rpre){ rpre_ga(N); ck(cudaMemset(g_egc,0,(size_t)N*D*4),"egc0"); }
-    if(g_ngram_on&&!g_ng_layer) ngram_forward(a,tokG,N);
-    if(g_eg_on) eg_fwd(a,tokG,N,0);
-    if(!g_lk_init) loop_setk(&gC,env_i("CUDALM_LOOP_K",0));
-    for(int l=0;l<gC.L;l++){
-        if(g_pscratch) qlm_render_layer(&QQ,(float*)P,l);
-        if(g_ngram_on&&l&&l==g_ng_layer) ngram_forward(a,tokG,N);
-        if(g_eg_on&&l) eg_fwd(a,tokG,N,l);
-        if(g_lskip[l]){ e_cpy(l+1<gC.L?a->a_in[l+1]:a->x_final,a->a_in[l],(size_t)N*D); continue; }   /* skipped loop pass */
+static int g_deep_off=-1;   /* CUDALM_DEEP_OFF=1: skip the deep block (eval ablation) */
+/* ---- CUDALM_DEEP runtime (22r). The block runs the trunk's own layer code (fwd_layer/bwd_layer) with gC and the
+ * per-layer globals swapped to the block's sub-model; each trunk GA gets its own block GA + buffers. ---- */
+static void fwd_layer(const float*P,const Off*o,const Off*rd,GA*a,int l);
+static void bwd_layer(const float*P,float*G,const Off*o,const Off*og,const Off*rd,GA*a,int l);
+#ifndef CUDALM_CPU
+__global__ void k_deep_gate(const float*fn,const float*v,const float*b,float*g,int d,int on){
+    if(!on){ if(threadIdx.x==0) g[blockIdx.x]=1.0f; return; }   /* ungated: g=1, k_deep_gate_b then gives ds=0 */
+    size_t o=(size_t)blockIdx.x*d; float s=0,x=0,z=0;
+    for(int i=threadIdx.x;i<d;i+=blockDim.x) s+=fn[o+i]*v[i];
+    bsum3(s,x,z); if(threadIdx.x==0) g[blockIdx.x]=1.0f/(1.0f+expf(-(s+b[0]))); }
+__global__ void k_deep_inj(float*x,const float*y,const float*g,size_t n,int D){
+    size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; if(i<n) x[i]+=g[i/D]*y[i]; }
+__global__ void k_deep_gate_b(const float*dx,const float*y,const float*g,float*dy,float*ds,int D){
+    size_t o=(size_t)blockIdx.x*D; float a=0,x=0,z=0;
+    for(int i=threadIdx.x;i<D;i+=blockDim.x) a+=dx[o+i]*y[o+i];
+    bsum3(a,x,z); float gg=g[blockIdx.x];
+    for(int i=threadIdx.x;i<D;i+=blockDim.x) dy[o+i]=gg*dx[o+i];
+    if(threadIdx.x==0) ds[blockIdx.x]=a*gg*(1.0f-gg); }
+__global__ void k_deep_dsv(float*dfn,const float*ds,const float*v,size_t n,int d){
+    size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; if(i<n) dfn[i]+=ds[i/d]*v[i%d]; }
+__global__ void k_deep_sum(const float*x,int n,float*out){   /* out[0] += sum(x), one 256-thread block */
+    __shared__ float sh[256]; float s=0; for(int i=threadIdx.x;i<n;i+=256) s+=x[i]; sh[threadIdx.x]=s; __syncthreads();
+    for(int k=128;k>0;k>>=1){ if(threadIdx.x<k) sh[threadIdx.x]+=sh[threadIdx.x+k]; __syncthreads(); }
+    if(!threadIdx.x) out[0]+=sh[0]; }
+__global__ void k_deep_stat(const float*x,const float*y,const float*g,float*o,int D){   /* per row: |x|^2, |g y|^2 */
+    size_t r=(size_t)blockIdx.x*D; float a=0,b=0,z=0, gg=g[blockIdx.x];
+    for(int i=threadIdx.x;i<D;i+=blockDim.x){ a+=x[r+i]*x[r+i]; b+=gg*gg*y[r+i]*y[r+i]; }
+    bsum3(a,b,z); if(!threadIdx.x){ o[2*blockIdx.x]=a; o[2*blockIdx.x+1]=b; } }
+typedef struct { GA*key,*a; int N,nl; float *xr,*xn,*rin,*y,*g,*dy,*ds,*dxn,*dxr,*st; hbf**bfw; } DeepRt;
+static DeepRt g_drt[4]; static int g_ndrt=0, g_dinit=0;
+static Cfg g_dc; static Off g_dof; static DOff g_dq;
+static double g_dst_g=0,g_dst_x=0,g_dst_i=0; static long g_dst_n=0;   /* eval forwards: gate sum, |x_w|^2, |g y|^2, rows */
+typedef struct { Cfg c; float*Wg,*WgG; unsigned char sk[64]; int canA,canC,vres,rpre,agp,shF; hbf**bfw; } DSw;
+static void deep_in(DSw*s,DeepRt*R,float*wg,float*wgG){
+    s->c=gC; s->Wg=g_Wg; s->WgG=g_WgG; memcpy(s->sk,g_lskip,64); s->canA=g_canA; s->canC=g_canC; s->vres=g_vres;
+    s->rpre=g_rpre; s->agp=g_agphys; s->shF=g_shF; s->bfw=g_bfw;
+    Cfg d=g_dc; d.T=gC.T; gC=d; g_Wg=wg; g_WgG=wgG; memset(g_lskip,0,64); g_canA=g_canC=0; g_vres=0; g_rpre=0; g_agphys=1; g_shF=0;
+    g_bfw=R->bfw; }
+static void deep_out(DSw*s,DeepRt*R){
+    R->bfw=g_bfw; gC=s->c; g_Wg=s->Wg; g_WgG=s->WgG; memcpy(g_lskip,s->sk,64); g_canA=s->canA; g_canC=s->canC; g_vres=s->vres;
+    g_rpre=s->rpre; g_agphys=s->agp; g_shF=s->shF; g_bfw=s->bfw; }
+static DeepRt* deep_rt(GA*a){
+    if(!g_dinit){ deep_cfg(&gC,&g_dc); calc_offsets(&g_dc,&g_dof); deep_layout(&gC,&g_dq); g_dinit=1; }
+    for(int i=0;i<g_ndrt;i++) if(g_drt[i].key==a){
+        if(a->N>g_drt[i].N){ fprintf(stderr,"[deep] activation set grew (%d > %d rows)\n",a->N,g_drt[i].N); exit(1); }
+        return &g_drt[i]; }
+    if(g_ndrt==4){ fprintf(stderr,"[deep] more than 4 activation sets\n"); exit(1); }
+    DeepRt*R=&g_drt[g_ndrt++]; memset(R,0,sizeof *R); R->key=a; R->N=a->N;
+    int N=a->N, tr=a->dout!=NULL; size_t ND=(size_t)N*gC.D;
+    R->xr=(float*)dmalloc(ND*4); R->xn=(float*)dmalloc(ND*4); R->rin=(float*)dmalloc((size_t)N*4);
+    R->y=(float*)dmalloc(ND*4); R->g=(float*)dmalloc((size_t)N*4); R->st=(float*)dmalloc((size_t)N*8);
+    if(tr){ R->dy=(float*)dmalloc(ND*4); R->ds=(float*)dmalloc((size_t)N*4); R->dxn=(float*)dmalloc(ND*4); R->dxr=(float*)dmalloc(ND*4); }
+    DSw s; deep_in(&s,R,NULL,NULL); gC.V=16; R->a=ga_new(N,tr); deep_out(&s,R);
+    return R; }
+static void deep_fwd(const float*P,const Off*o,GA*a,int l){
+    DeepRt*R=deep_rt(a); GA*b=R->a; int N=a->N,D=gC.D,d=gC.dd; const float*Pd=P+o->deep; const DOff*q=&g_dq;
+    b->N=N; b->tr=a->tr;
+    e_cpy(R->xr,a->a_in[l],(size_t)N*D);
+    e_rmsf(R->xr,Pd,q->gin,R->xn,R->rin,N,D);
+    g_ab(R->xn,Pd+q->win,b->a_in[0],N,D,d);                                  kchk("deep in",-1);
+    {   /* passes this forward: DEEP_LOOP_RAND (train) draws 1..k, DEEP_LOOP_K fixes it (eval); bwd reuses R->nl */
+        static int kr=-1,kk=-1; int U=gC.dU, K=gC.dL/U;
+        if(kr<0){ kr=env_i("CUDALM_DEEP_LOOP_RAND",0); kk=env_i("CUDALM_DEEP_LOOP_K",K); if(kk<1||kk>K) kk=K;
+                  if(K>1&&(kr||kk!=K)) printf("[deep] passes: %s (of %d)\n",kr?"random 1..k per train step":"fixed",kk); }
+        R->nl=(a->tr&&kr?1+rand()%K:kk)*U; }
+    if(!R->bfw) R->bfw=(hbf**)calloc(64,sizeof(hbf*));   /* bf16 weight cache sized for the full depth, not this pass count */
+    DSw s; deep_in(&s,R,(float*)Pd+q->wg,NULL); gC.L=R->nl;
+    for(int v=0;v<gC.L;v++) fwd_layer(Pd,&g_dof,&g_dof,b,v);
+    e_rmsf(b->x_final,Pd,g_dof.nf,b->fn,b->fnr,N,d);
+    deep_out(&s,R);
+    g_ab(b->fn,Pd+q->wout,R->y,N,d,D);
+    static int gon=-1; if(gon<0) gon=env_i("CUDALM_DEEP_GATE",1);
+    KL(k_deep_gate,N,128)(b->fn,Pd+q->gv,Pd+q->gb,R->g,d,gon);                  kchk("deep out",-1); }
+static void deep_inject(GA*a,int l){
+    DeepRt*R=deep_rt(a); int N=a->N,D=gC.D; size_t n=(size_t)N*D;
+    static int every=-1; static long cnt=0; if(every<0) every=env_i("CUDALM_DEEP_STAT_EVERY",1000);
+    int trs=a->tr&&every>0&&(++cnt%every)==0;
+    if(!a->tr||trs){   /* gate mean and injection / residual norm ratio (eval: accumulated; train: printed) */
+        double sg=g_dst_g,sx=g_dst_x,si=g_dst_i; long sn=g_dst_n;
+        KL(k_deep_stat,N,128)(a->a_in[l],R->y,R->g,R->st,D);
+        float*h=(float*)malloc((size_t)N*12); ck(cudaMemcpy(h,R->st,(size_t)N*8,cudaMemcpyDeviceToHost),"deep st");
+        ck(cudaMemcpy(h+2*N,R->g,(size_t)N*4,cudaMemcpyDeviceToHost),"deep g");
+        for(int i=0;i<N;i++){ g_dst_x+=h[2*i]; g_dst_i+=h[2*i+1]; g_dst_g+=h[2*N+i]; } g_dst_n+=N; free(h);
+        if(trs){ printf("[deep] train fwd %ld: gate mean %.4f, |g*y| / |x_w| = %.4f\n",cnt,(g_dst_g-sg)/(g_dst_n-sn),
+                        sqrt((g_dst_i-si)/((g_dst_x-sx)>0?(g_dst_x-sx):1))); fflush(stdout);
+                 g_dst_g=sg; g_dst_x=sx; g_dst_i=si; g_dst_n=sn; } }
+    KL(k_deep_inj,nblk(n,TPB),TPB)(a->a_in[l],R->y,R->g,n,D);                kchk("deep inject",l); }
+static void deep_bwd(const float*P,float*G,const Off*o,GA*a){
+    DeepRt*R=deep_rt(a); GA*b=R->a; int N=a->N,D=gC.D,d=gC.dd; const float*Pd=P+o->deep; float*Gd=G+o->deep; const DOff*q=&g_dq;
+    KL(k_deep_gate_b,N,128)(a->dout,R->y,R->g,R->dy,R->ds,D);
+    g_atb(b->fn,R->dy,Gd+q->wout,N,d,D);
+    g_abt(R->dy,Pd+q->wout,b->dfn,N,D,d);
+    KL(k_deep_dsv,nblk((size_t)N*d,TPB),TPB)(b->dfn,R->ds,Pd+q->gv,(size_t)N*d,d);
+    g_atb(b->fn,R->ds,Gd+q->gv,N,d,1);
+    KL(k_deep_sum,1,256)(R->ds,N,Gd+q->gb);                                  kchk("deep gate bwd",-1);
+    DSw s; deep_in(&s,R,(float*)Pd+q->wg,Gd+q->wg); gC.L=R->nl;
+    ck(cudaMemset(b->dout,0,(size_t)N*d*4),"deep dout0");
+    e_rmsb(b->x_final,Pd,g_dof.nf,b->fnr,b->dfn,b->dout,Gd,g_dof.nf,N,d);
+    for(int v=gC.L-1;v>=0;v--){ bwd_layer(Pd,Gd,&g_dof,&g_dof,&g_dof,b,v); layer_sync(); }
+    deep_out(&s,R);
+    g_atb(R->xn,b->dout,Gd+q->win,N,D,d);
+    g_abt(b->dout,Pd+q->win,R->dxn,N,d,D);
+    ck(cudaMemset(R->dxr,0,(size_t)N*D*4),"deep dxr0");
+    e_rmsb(R->xr,Pd,q->gin,R->rin,R->dxn,R->dxr,Gd,q->gin,N,D);              kchk("deep in bwd",-1); }
+static void deep_dxr(GA*a){ DeepRt*R=deep_rt(a); e_add(a->dout,R->dxr,(size_t)a->N*gC.D); }
+static void deep_stats_print(const char*tag){
+    if(!gC.dL||!g_dst_n) return;
+    printf("[deep] %s: gate mean %.4f, |g*y| / |x_w| = %.4f (%ld rows)\n",tag,g_dst_g/g_dst_n,sqrt(g_dst_i/(g_dst_x>0?g_dst_x:1)),g_dst_n);
+    g_dst_g=g_dst_x=g_dst_i=0; g_dst_n=0; fflush(stdout); }
+#else
+static void deep_fwd(const float*,const Off*,GA*,int){ fprintf(stderr,"CUDALM_DEEP: GPU build only\n"); exit(1); }
+static void deep_inject(GA*,int){}
+static void deep_bwd(const float*,float*,const Off*,GA*){}
+static void deep_dxr(GA*){}
+static void deep_stats_print(const char*){}
+#endif
+static void fwd_layer(const float*P,const Off*o,const Off*rd,GA*a,int l){
+    int N=a->N,D=gC.D,KD=gC.KD;
         e_rmsf(a->a_in[l],P,rd->an1[l],g_canA?a->cna[l]:a->a_norm[l],a->r1[l],N,D); kchk("fwd rmsnorm1",l);
         if(g_canA) canon_fwd(a->cna[l],l,0,a->a_norm[l],N);
         f8_hold(a->a_norm[l],N,D);
@@ -6032,7 +6168,7 @@ static void gpu_forward(const float*P,const Off*o,GA*a,const int*tokG){
         } else { e_rope(a->qh[l],gC.H,N,0); e_rope(a->kh[l],gC.KV,N,0); } kchk("fwd rope",l);
         e_attn(a,N,l);                                                     kchk("fwd attn",l);
         const float*ao=a->att[l];
-        if(g_attg){ g_ab(a->a_norm[l],g_Wg+(size_t)l*D*D,a->agz[l],N,D,D);
+        if(g_attg){ g_ab(a->a_norm[l],g_Wg+(size_t)AGL(l)*D*D,a->agz[l],N,D,D);
             KL(k_agate_f,nblk((size_t)N*D,TPB),TPB)(a->att[l],a->agz[l],a->attg,(size_t)N*D); ao=a->attg; }
         g_ab_res(ao,P+rd->wo[l],a->f_in[l],a->a_in[l],N,D,D);               kchk("fwd wo+res",l);
         e_rmsf(a->f_in[l],P,rd->an2[l],g_canC?a->cnc[l]:a->f_norm[l],a->r2[l],N,D); kchk("fwd rmsnorm2",l);
@@ -6052,6 +6188,27 @@ static void gpu_forward(const float*P,const Off*o,GA*a,const int*tokG){
             g_ab_res(a->acttmp,P+rd->w2[l],out,a->f_in[l],N,F,D);          kchk("fwd w2+res",l);
         }
         layer_sync();
+}
+static void gpu_forward(const float*P,const Off*o,GA*a,const int*tokG){
+    int N=a->N,D=gC.D;
+    const Off*rd=g_prd?g_prd:o;
+    g_fwd_id++; g_ds_on=g_dscale&&a->tr; g_ds_step+=g_ds_on;
+    KL(k_embed,nblk((size_t)N*D,TPB),TPB)(P,rd->emb,tokG,a->a_in[0],N,D); kchk("fwd embed",-1);
+    x1_docstart(tokG,N); ga_x1(a);
+    if(g_rpre){ rpre_ga(N); ck(cudaMemset(g_egc,0,(size_t)N*D*4),"egc0"); }
+    if(g_ngram_on&&!g_ng_layer) ngram_forward(a,tokG,N);
+    if(g_eg_on) eg_fwd(a,tokG,N,0);
+    if(!g_lk_init) loop_setk(&gC,env_i("CUDALM_LOOP_K",0));
+    if(g_deep_off<0) g_deep_off=env_i("CUDALM_DEEP_OFF",0)!=0;
+    int deep=gC.dL&&!g_deep_off;
+    for(int l=0;l<gC.L;l++){
+        if(g_pscratch) qlm_render_layer(&QQ,(float*)P,l);
+        if(g_ngram_on&&l&&l==g_ng_layer) ngram_forward(a,tokG,N);
+        if(g_eg_on&&l) eg_fwd(a,tokG,N,l);
+        if(deep&&l==gC.dr+1) deep_fwd(P,o,a,l);
+        if(deep&&l==gC.dw) deep_inject(a,l);
+        if(g_lskip[l]){ e_cpy(l+1<gC.L?a->a_in[l+1]:a->x_final,a->a_in[l],(size_t)N*D); continue; }   /* skipped loop pass */
+        fwd_layer(P,o,rd,a,l);
     }
     e_rmsf(a->x_final,P,rd->nf,a->fn,a->fnr,N,D);                           kchk("fwd final norm",-1);
 }
@@ -6141,24 +6298,8 @@ static void gpu_head_bwd(const float*P,float*G,const Off*o,GA*a,const int*tgtG){
 
 /* ---- backward (mirrors the verified CPU backward op-for-op) ---- */
 static void qlm_fused_layer(float*P,float*G,const Off*o,const Off*og,int l);
-static void gpu_backward(const float*P,float*G,const Off*o,GA*a,const int*tokG,const int*tgtG){
-    int N=a->N,D=gC.D,F=gC.F,KD=gC.KD;
-    const Off*og = g_fused ? &g_goff : o;
-    const Off*rd = g_prd ? g_prd : o;
-    g_og = g_fused ? &g_goff : NULL;
-    if(!g_acc_j){   /* CUDALM_ACCUM: later micro-batches add into the same gradients */
-        ck(cudaMemset(G,0,(g_fused?g_gsize:param_count(&gC))*4),"zero G");
-        if(g_attg) ck(cudaMemset(g_WgG,0,(size_t)gC.L*D*D*4),"zero WgG");
-        if(g_xn) ck(cudaMemset(g_xG,0,g_xn*4),"zero xG"); }
-    gpu_head_bwd(P,G,o,a,tgtG);
-    ck(cudaMemset(a->dout,0,(size_t)N*D*4),"zero dout");
-    e_rmsb(a->x_final,P,rd->nf,a->fnr,a->dfn,a->dout,G,og->nf,N,D);
-    for(int l=gC.L-1;l>=0;l--){
-        if(g_pscratch) qlm_render_layer(&QQ,(float*)P,l);
-        /* the shared block still holds the PREVIOUS layer's gradients */
-        if(g_fused && !getenv("CUDALM_QLM_NOALIAS") && !getenv("CUDALM_QLM_NOREUSE"))
-            ck(cudaMemset(G+g_layer_g0,0,g_layer_gn*4),"zero layer G");
-        if(g_lskip[l]){ if(g_ngram_on&&l&&l==g_ng_layer) ngram_backward(a,tokG,N); if(g_eg_on&&l) engram_backward(a,tokG,N,l); continue; }
+static void bwd_layer(const float*P,float*G,const Off*o,const Off*og,const Off*rd,GA*a,int l){
+    int N=a->N,D=gC.D,KD=gC.KD;
         if(lyT(&gC,l)){
             moe_backward(P,G,o,a,l,N);                                     kchk("bwd moe",l);
             if(g_shF) shared_bwd(a,l,N);
@@ -6255,10 +6396,33 @@ static void gpu_backward(const float*P,float*G,const Off*o,GA*a,const int*tokG,c
         g_atb(a->a_norm[l],a->dq,G+og->wq[l],N,D,D);
         g_atb(a->a_norm[l],a->dk,G+og->wk[l],N,D,KD);
         g_atb(a->a_norm[l],a->dv,G+og->wv[l],N,D,KD);                       kchk("bwd qkv",l);
-        if(g_attg){ g_abt_b(a->dz,g_Wg+(size_t)l*D*D,a->danorm,N,D,D,1.0f);
-            g_atb(a->a_norm[l],a->dz,g_WgG+(size_t)l*D*D,N,D,D);           kchk("bwd agate",l); }
+        if(g_attg){ g_abt_b(a->dz,g_Wg+(size_t)AGL(l)*D*D,a->danorm,N,D,D,1.0f);
+            g_atb(a->a_norm[l],a->dz,g_WgG+(size_t)AGL(l)*D*D,N,D,D);           kchk("bwd agate",l); }
         if(g_canA) canon_bwd(a->danorm,a->cna[l],l,0,a->d2,N);
         e_rmsb(a->a_in[l],P,rd->an1[l],a->r1[l],g_canA?a->d2:a->danorm,a->dout,G,og->an1[l],N,D); kchk("bwd rmsnorm1",l);
+}
+static void gpu_backward(const float*P,float*G,const Off*o,GA*a,const int*tokG,const int*tgtG){
+    int N=a->N,D=gC.D;
+    const Off*og = g_fused ? &g_goff : o;
+    const Off*rd = g_prd ? g_prd : o;
+    g_og = g_fused ? &g_goff : NULL;
+    if(!g_acc_j){   /* CUDALM_ACCUM: later micro-batches add into the same gradients */
+        ck(cudaMemset(G,0,(g_fused?g_gsize:param_count(&gC))*4),"zero G");
+        if(g_attg) ck(cudaMemset(g_WgG,0,(size_t)gC.L*D*D*4),"zero WgG");
+        if(g_xn) ck(cudaMemset(g_xG,0,g_xn*4),"zero xG"); }
+    gpu_head_bwd(P,G,o,a,tgtG);
+    ck(cudaMemset(a->dout,0,(size_t)N*D*4),"zero dout");
+    e_rmsb(a->x_final,P,rd->nf,a->fnr,a->dfn,a->dout,G,og->nf,N,D);
+    int deep=gC.dL&&!g_deep_off;
+    for(int l=gC.L-1;l>=0;l--){
+        if(g_pscratch) qlm_render_layer(&QQ,(float*)P,l);
+        /* the shared block still holds the PREVIOUS layer's gradients */
+        if(g_fused && !getenv("CUDALM_QLM_NOALIAS") && !getenv("CUDALM_QLM_NOREUSE"))
+            ck(cudaMemset(G+g_layer_g0,0,g_layer_gn*4),"zero layer G");
+        if(g_lskip[l]){ if(g_ngram_on&&l&&l==g_ng_layer) ngram_backward(a,tokG,N); if(g_eg_on&&l) engram_backward(a,tokG,N,l); continue; }
+        bwd_layer(P,G,o,og,rd,a,l);
+        if(deep&&l==gC.dw) deep_bwd(P,G,o,a);       /* dout = d(input of layer dw), the injection's gradient */
+        if(deep&&l==gC.dr+1) deep_dxr(a);           /* the block read this layer's input */
         if(g_ngram_on&&l&&l==g_ng_layer) ngram_backward(a,tokG,N);
         if(g_eg_on&&l) engram_backward(a,tokG,N,l);
         layer_sync();
@@ -6573,7 +6737,7 @@ typedef struct { size_t off; int m,n,batch; long long stride; } MuT;
 static MuT g_mut[8+3*64]; static int g_nmut=0;
 static size_t g_mu_np=0;
 /* layer-block geometry, for telling AdamW which parameters Muon has taken */
-static size_t g_mu_l0=0,g_mu_per=0,g_mu_a2r=0;
+static size_t g_mu_l0=0,g_mu_per=0,g_mu_a2r=0, g_mu_l0b=0,g_mu_perb=0,g_mu_a2rb=0;   /* b: CUDALM_DEEP block layers */
 static float *gMuA=NULL,*gMuB=NULL,*gMuT=NULL,*gMuX=NULL,*gMuF=NULL;
 /* momentum + Nesterov lookahead, gathering one group's strided slice of G */
 #ifndef CUDALM_CPU
@@ -6638,6 +6802,11 @@ static void muon_build_table(const Cfg*c,const Off*o){
             MUADD(o->w2[l],F,D,E,(long long)F*D);
         }
     }
+    if(c->dL){ Cfg d; deep_cfg(c,&d); Off q; calc_offsets(&d,&q); size_t b=o->deep; int U=c->dU, dd=d.D, dk=d.KD, df=d.F;
+        long long ps=(long long)((q.nf-q.an1[0])/(size_t)U);
+        MUADD(b+q.wq[0],dd,dd,U,ps); MUADD(b+q.wk[0],dd,dk,U,ps); MUADD(b+q.wv[0],dd,dk,U,ps); MUADD(b+q.wo[0],dd,dd,U,ps);
+        MUADD(b+q.w1[0],dd,df,U,ps); MUADD(b+q.w3[0],dd,df,U,ps); MUADD(b+q.w2[0],df,dd,U,ps);
+        g_mu_l0b=b+q.an1[0]; g_mu_perb=(size_t)ps; g_mu_a2rb=q.an2[0]-q.an1[0]; }
     #undef MUADD
 }
 static void muon_alloc(size_t np){
@@ -6675,8 +6844,10 @@ static void gpu_muon(float*P,float*G,float lr){
          * the SAME learning rate the existing WSD schedule already produces,
          * instead of needing a separately tuned rate an order of magnitude up. */
         float scale=0.2f*sqrtf((float)(m>n?m:n));
+        static float dlm=-1; if(dlm<0){ const char*e=getenv("CUDALM_DEEP_LRMULT"); dlm=e?(float)atof(e):1.0f; }
+        float lm=gC.dL&&t->off>=g_mu_l0b&&g_mu_l0b?dlm:1.0f;
         KL(k_mu_apply,nblk(tot,TPB),TPB)(P,gMuX,t->off,t->stride,mn,tot,
-                                          lr*g_muon_lrmul,scale,wd);
+                                          lr*g_muon_lrmul*lm,scale,wd);
     }
     kchk("muon",-1);
 }
@@ -6768,8 +6939,14 @@ static int gpu_adam(float*P,float*G,bf16*M,bf16*V,size_t np,float lr,int t){
     if(g_muon){
         if(!gMuM) muon_alloc(np);
         mu.on=1; mu.l0=g_mu_l0; mu.per=g_mu_per; mu.L=gC.lp?gC.lp:gC.L; mu.D=gC.D; mu.a2r=g_mu_a2r;
+        mu.l0b=g_mu_l0b; mu.perb=g_mu_perb; mu.Lb=gC.dL?gC.dU:0; mu.Db=gC.dd; mu.a2rb=g_mu_a2rb;
     }
-    KL(k_adamw,nblk(np,TPB),TPB)(P,G,M,V,np,lr,b1,b2,wd,bc1,bc2,
+    static float dlm=-1; if(dlm<0){ const char*e=getenv("CUDALM_DEEP_LRMULT"); dlm=e?(float)atof(e):1.0f; if(gC.dL&&dlm!=1.0f) printf("[deep] LR x%g on the block\n",dlm); }
+    if(gC.dL&&dlm!=1.0f){ Off od; calc_offsets(&gC,&od); size_t b=od.deep; MuSkip m2=mu; m2.L=0;
+        if(mu.on) m2.l0b=mu.l0b-b;
+        KL(k_adamw,nblk(b,TPB),TPB)(P,G,M,V,b,lr,b1,b2,wd,bc1,bc2,g_lmul,g_lay0,g_layper,gC.L,mu,g_muon?NULL:gs);
+        KL(k_adamw,nblk(np-b,TPB),TPB)(P+b,G+b,M+b,V+b,np-b,lr*dlm,b1,b2,wd,bc1,bc2,NULL,0,0,0,m2,g_muon?NULL:gs); }
+    else KL(k_adamw,nblk(np,TPB),TPB)(P,G,M,V,np,lr,b1,b2,wd,bc1,bc2,
                                   g_lmul,g_lay0,g_layper,gC.L,mu,g_muon?NULL:gs);
     if(g_muon) gpu_muon(P,G,lr);
     return 1;
@@ -7064,6 +7241,21 @@ static const EnvReg g_envreg[]={
  {"CUDALM_LOOP","","model","looped layers a-bxk: run layers a..b k times, shared weights (e.g. 1-4x2)",0},
  {"CUDALM_LOOP_RAND","0","train","looped model: draw the pass count 1..k per step (recurrent-depth training)",0},
  {"CUDALM_LOOP_K","0","model","looped model: run only the first K passes (0 = all; eval at chosen depth)",0},
+ {"CUDALM_DEEP","0","model","deep block: depth (virtual layers); 0 = off (set at new)",0},
+ {"CUDALM_DEEP_D","256","model","deep block width",0},
+ {"CUDALM_DEEP_F","2.5*D","model","deep block FFN width",0},
+ {"CUDALM_DEEP_H","D/64","model","deep block heads (head dim must equal the trunk's)",0},
+ {"CUDALM_DEEP_KV","1","model","deep block KV heads",0},
+ {"CUDALM_DEEP_LOOP","1","model","deep block: unique layers = DEEP/k, each run k times",0},
+ {"CUDALM_DEEP_READ","0","model","deep block reads the residual after trunk layer r",0},
+ {"CUDALM_DEEP_WRITE","READ+1","model","deep block adds g*y into the input of trunk layer w",0},
+ {"CUDALM_DEEP_OFF","0","eval","1 = skip the deep block (ablation; eval only)",0},
+ {"CUDALM_DEEP_LOOP_RAND","0","train","looped deep block: random 1..k passes per train step",0},
+ {"CUDALM_DEEP_LOOP_K","=LOOP","eval","looped deep block: passes to run (1..k)",1},
+ {"CUDALM_DEEP_GATE","1","model","deep block: 1 = per-token sigmoid gate, 0 = ungated (g = 1)",0},
+ {"CUDALM_DEEP_WOUT","0","model","deep block: Wout init std at new (0 = silent branch)",0},
+ {"CUDALM_DEEP_LRMULT","1","optim","deep block: LR multiplier (AdamW + Muon)",0},
+ {"CUDALM_DEEP_STAT_EVERY","1000","train","deep block: print gate/injection stats every N training forwards (0 = off)",0},
  {"CUDALM_ACCUM","1","train","gradient accumulation: micro-batches of CUDALM_BATCH per optimizer step (steps/epoch shrink k-fold)",0},
  {"CUDALM_LMEVAL_N","16384","run","lmeval: tokens per batch (rounded down to whole rows; lower it if VRAM spills)",0},
  {"CUDALM_CB_B","16","run","chatbench: sequences per batch (lower it if VRAM spills, e.g. looped models at T=512)",0},
@@ -7266,9 +7458,10 @@ static int topk_parse(const char*tk,const char*tl,int*kl){   /* mirrors main(); 
     for(int i=0;tl&&*tl&&i<64;i++){ int v=atoi(tl); kl[i]=v; if(v>k&&v<=8) k=v; while(*tl&&*tl!=',') tl++; if(*tl) tl++; }
     return k; }
 
-typedef struct { double bb,moe_off,attg,tbl,w,mact,tot,act; } PStats;
+typedef struct { double bb,moe_off,attg,tbl,w,mact,tot,act,deep; } PStats;
 static void pstats(const Cfg*c,const MemCfg*m,int topk,const int*kl,int attg,PStats*s){
     memset(s,0,sizeof *s); s->bb=(double)param_count(c); double ef=3.0*c->D*c->F;
+    if(c->dL){ Off od; calc_offsets(c,&od); s->deep=s->bb-(double)od.deep; s->bb=(double)od.deep; }
     if(c->n_exp>0){ double a=0; int PE=0;
         for(int l=0;l<c->L;l++){ int t=lyT(c,l), E=lyE(c,l), k=kl&&kl[l]>0?kl[l]:topk; if(!t) continue; if(k>E) k=E;
             if(t==2){ a+=k; PE=E; } else s->moe_off+=(E-k)*ef; }
@@ -7279,7 +7472,7 @@ static void pstats(const Cfg*c,const MemCfg*m,int topk,const int*kl,int attg,PSt
     else if(m->mode==2&&m->De>0){ int S=m->no*m->H, al=128%m->De==0?128/m->De:1;
         s->tbl=(double)S*((m->R+al-1)/al*al)*m->De;
         s->w=m->np*((double)S*m->De*c->D*(1+m->gate)+(m->conv?5.0*c->D:0)); s->mact=(double)S*m->De+s->w; }
-    s->tot=s->bb+s->attg+s->tbl+s->w; s->act=s->bb-s->moe_off+s->attg+s->mact; }
+    s->tot=s->bb+s->deep+s->attg+s->tbl+s->w; s->act=s->bb+s->deep-s->moe_off+s->attg+s->mact; }
 static const char*pcomma(double v){   /* exact count with thousands separators; 4 rotating buffers */
     static char b[4][32]; static int r; char*o=b[r++&3], t[32]; int n=snprintf(t,sizeof t,"%.0f",v), k=0;
     for(int i=0;i<n;i++){ if(i&&(n-i)%3==0) o[k++]=','; o[k++]=t[i]; } o[k]=0; return o; }
@@ -7296,6 +7489,8 @@ static void pstats_print(const Cfg*c,const MemCfg*m,int topk,const int*kl,int at
                           kl&&kl[0]?" max, per-layer":"",(c->pool?1.0:c->L)*c->n_exp*3.0*c->D*c->F/1e6);
     printf("\n");
     if(attg) printf("  attn gate   %9.2fM %12s\n",s.attg/1e6,pcomma(s.attg));
+    if(c->dL) printf("  deep block  %9.2fM %12s   %d layers (%d unique) d=%d F=%d H=%d KV=%d, reads after layer %d, adds into layer %d input\n",
+        s.deep/1e6,pcomma(s.deep),c->dL,c->dU,c->dd,c->dF,c->dH,c->dKV,c->dr,c->dw);
     if(m->mode==1) printf("  ngram       %9.2fM %12s   table %.2fM (%d rows x %d, order %d%s, %s) + proj%s %.2fM at layer %d\n",
         (s.tbl+s.w)/1e6,pcomma(s.tbl+s.w),s.tbl/1e6,m->R,m->De,m->order,m->tri?"+tri":"",m->q4?"q4":"fp32",m->gate?"+gate":"",s.w/1e6,m->layer);
     else if(m->mode==2){ char o[32]="", ly[48]=""; for(int i=0;i<m->no&&i<4;i++) snprintf(o+strlen(o),sizeof o-strlen(o),"%s%d",i?",":"",m->ord[i]);
@@ -7439,7 +7634,7 @@ __global__ void __launch_bounds__(1024) k_dec_sample(const float*logits,int V,co
     for(int i=0;i<k;i++){ u-=__expf((sv[i]-sv[0])*it); if(u<=0){ pick=i; break; } }
     out[s]=si[pick]; lp[s]=sv[pick]-ls; }
 
-static int dec_ok(void){ return (!g_ngram_on||g_ng_order+g_ng_tri<=4) && !g_pscratch && gC.hd<=2*WARP && !vres_on(); }   /* tokw keeps 4 tokens */
+static int dec_ok(void){ return (!g_ngram_on||g_ng_order+g_ng_tri<=4) && !g_pscratch && gC.hd<=2*WARP && !vres_on() && !gC.dL; }   /* tokw keeps 4 tokens */
 static Dec* dec_new(int B,int Tm){
     Dec*d=(Dec*)calloc(1,sizeof(Dec)); int L=gC.L,D=gC.D,KD=gC.KD; d->B=B; d->Tm=Tm; d->R=3*g_eg_dil+1;
     d->K=(float**)calloc(L,sizeof(float*)); d->V=(float**)calloc(L,sizeof(float*)); d->cA=(float**)calloc(L,sizeof(float*)); d->cC=(float**)calloc(L,sizeof(float*));
@@ -7789,7 +7984,7 @@ static int cmd_info(int argc,char**argv){
     if(!memcmp(mg,"TLQ1",4)){ nh=11; ver=4; } else if(!memcmp(mg,"TLQ2",4)){ nh=13; ver=5; } else nh=hdr_ints(mg,&ver);
     if(got!=4||!nh||fread(h,4,nh,f)!=(size_t)nh){ fclose(f); fprintf(stderr,"%s: not a model file\n",p); return 1; }
     lm_fseek64(f,0,SEEK_END); double mb=lm_ftell64(f)/1048576.0; fclose(f);
-    Cfg c; cfg_from_hdr(&c,h,ver);
+    Cfg c; cfg_from_hdr(&c,h,ver); deep_apply(&c);
     printf("%s  (%.1f MB, %.4s)\n  D=%d L=%d H=%d KV=%d F=%d T=%d V=%d experts=%d%s win=%d full_every=%d mtp=%d\n",
            p,mb,mg,c.D,c.L,c.H,c.KV,c.F,c.T,c.V,c.n_exp,c.pool?" (UniPool)":"",c.win,c.full_every,c.n_mtp);
     if(c.mod){ printf("  layout:"); for(int l=0;l<c.L;l++){ int t=lyT(&c,l); printf(t==0?" D%d":t==1?" M%d":" P%d",t?lyE(&c,l):lyF(&c,l)); } printf("\n"); }
@@ -7845,7 +8040,7 @@ static int cmd_new(int argc,char**argv){
     c.full_every = argc>7 ? atoi(argv[7]) : 0; if(c.full_every<0) c.full_every=0;
     if(c.win>=c.T) c.win=0;                    /* window covers everything -> just full */
     if(!layout_apply(&c)) return 1;
-    cfg_derive(&c);
+    cfg_derive(&c); deep_apply(&c);
     char path[1024]; model_path(name,path,sizeof(path));
     { FILE*e=fopen(path,"rb"); if(e){ fclose(e); fprintf(stderr,"model '%s' already exists (%s)\n",name,path); return 1; } }
     Off o; calc_offsets(&c,&o);
@@ -7869,6 +8064,18 @@ static int cmd_new(int argc,char**argv){
         for(size_t i=0;i<efd;i++) P[o.w2[l]+i]=scaled*rnd_normal();
     }
     for(int i=0;i<c.D;i++) P[o.nf+i]=1.0f;
+    if(c.dL){ Cfg dc; deep_cfg(&c,&dc); Off q; calc_offsets(&dc,&q); DOff g; deep_layout(&c,&g); float*Q=P+o.deep;
+        size_t dd=(size_t)dc.D*dc.D, dk=(size_t)dc.D*dc.KD, df=(size_t)dc.D*dc.F; float sc=0.02f/sqrtf(2.0f*dc.L);
+        for(int v=0;v<dc.L;v++){ for(int i=0;i<dc.D;i++){ Q[q.an1[v]+i]=1.0f; Q[q.an2[v]+i]=1.0f; }
+            if(lyA(&dc,v)) continue;
+            for(size_t i=0;i<dd;i++){ Q[q.wq[v]+i]=0.02f*rnd_normal(); Q[q.wo[v]+i]=sc*rnd_normal(); }
+            for(size_t i=0;i<dk;i++){ Q[q.wk[v]+i]=0.02f*rnd_normal(); Q[q.wv[v]+i]=0.02f*rnd_normal(); }
+            for(size_t i=0;i<df;i++){ Q[q.w1[v]+i]=0.02f*rnd_normal(); Q[q.w3[v]+i]=0.02f*rnd_normal(); Q[q.w2[v]+i]=sc*rnd_normal(); } }
+        for(int i=0;i<dc.D;i++) Q[q.nf+i]=1.0f;
+        for(int i=0;i<c.D;i++) Q[g.gin+i]=1.0f;
+        float ws=getenv("CUDALM_DEEP_WOUT")?(float)atof(getenv("CUDALM_DEEP_WOUT")):0.0f;   /* 0: silent branch at init (22r had sc, gate shut) */
+        for(size_t i=0;i<(size_t)c.D*dc.D;i++){ Q[g.win+i]=0.02f*rnd_normal(); Q[g.wout+i]=ws*rnd_normal(); }
+        printf("[deep] init: Wout std %g, gate bias 0\n",ws); }   /* Wg, gate v/b: 0 */
     model_save_bundle(path,&c,P,np,NULL,0);     /* untrained: tokenizer adopted on first train */
     printf("[new] created %s  preset=%s params=%zu (%.2fM total)\n", path, ps, np, np/1e6);
     { MemCfg m; mem_from_env(&m,c.L); side_write(path,&m);
@@ -8765,6 +8972,13 @@ static void cmd_train(int argc,char**argv){
         if(g_fused||getenv("CUDALM_LR_BOOST_LAYERS")||env_i("CUDALM_SHARED_F",0)||(getenv("CUDALM_CANON")&&*getenv("CUDALM_CANON"))){
             fprintf(stderr,"[loop] CUDALM_LOOP does not combine with QLM_FUSED, LR_BOOST_LAYERS, SHARED_F or CANON\n"); exit(1); }
         printf("[loop] depth %d from %d physical layers:",c.L,c.lp); for(int v=0;v<c.L;v++) printf(" %d",c.lmap[v]); printf("\n"); }
+    if(c.dL){
+        if(g_fused||g_pscratch||g_qlm_on||getenv("CUDALM_LR_BOOST_LAYERS")||env_i("CUDALM_SHARED_F",0)||(getenv("CUDALM_CANON")&&*getenv("CUDALM_CANON"))
+           ||env_i("CUDALM_VRES",0)||env_i("CUDALM_DEEP_OFF",0)||env_i("CUDALM_ROUTER_PRE",0)){
+            fprintf(stderr,"[deep] CUDALM_DEEP does not combine with QLM, LR_BOOST_LAYERS, SHARED_F, CANON, VRES, ROUTER_PRE or DEEP_OFF\n"); exit(1); }
+        DOff q; size_t dn=deep_layout(&c,&q);
+        printf("[deep] block: %d layers (%d unique x %d) d=%d F=%d H=%d KV=%d, reads after layer %d, adds into layer %d input, %.2fM params\n",
+               c.dL,c.dU,c.dL/c.dU,c.dd,c.dF,c.dH,c.dKV,c.dr,c.dw,dn/1e6); }
     ngram_setup(&c);
     { MemCfg m; mem_live(&m); side_write(mpath,&m); }
     if(g_ngram_on) ngram_load(optpath);
@@ -9463,6 +9677,47 @@ static void cmd_kdcache(int argc,char**argv){
 }
 /* vrescheck (20n): central finite differences vs gpu_backward on a random 3-layer dense model (Wv of layers 0-2,
  * Wq of layer 1), with CUDALM_VRES off and on. Exact in the CPU build (fp32); GPU fp16/FP8 paths are switched off. */
+/* deepcheck (22r): central finite differences vs gpu_backward for a random 3-layer model with the CUDALM_DEEP
+ * block (attention gates on) in three shapes: 4 layers read 0 -> write 1, looped 2x2 read 0 -> write 1,
+ * 3 layers read 0 -> write 2. Checks deep Win/Wout/gate/in-norm/out-norm/Wq/W1/attn gate and trunk Wq of layer 0.
+ * Run with CUDALM_TF32=0. */
+static void cmd_deepcheck(void){
+    lm_setenv("CUDALM_ATTN_GATE","1"); lm_setenv("CUDALM_DEEP_D","32"); lm_setenv("CUDALM_DEEP_H","2"); lm_setenv("CUDALM_DEEP_F","48");
+    const char*sh[3][4]={{"4","1","0","1"},{"4","2","0","1"},{"3","1","0","2"}}; int okall=1;
+    for(int v=0;v<3;v++){
+        lm_setenv("CUDALM_DEEP",sh[v][0]); lm_setenv("CUDALM_DEEP_LOOP",sh[v][1]); lm_setenv("CUDALM_DEEP_READ",sh[v][2]); lm_setenv("CUDALM_DEEP_WRITE",sh[v][3]);
+        Cfg c; preset("nano",&c); c.L=3; c.n_exp=0; c.n_mtp=0; c.T=32; c.win=0; c.full_every=0; cfg_derive(&c); deep_apply(&c);
+        gC=c; if(!v) cuda_init(); g_fp8gemm=0; g_fp16=0; g_bffn=0; g_dinit=0; g_ndrt=0; Off o; calc_offsets(&c,&o); if(!v) t1_setup(&c);
+        Cfg dc; deep_cfg(&c,&dc); Off q; calc_offsets(&dc,&q); DOff g; deep_layout(&c,&g); size_t b=o.deep;
+        size_t np=param_count(&c); float*Ph=(float*)malloc(np*4); for(size_t i=0;i<np;i++) Ph[i]=0.05f*rnd_normal();
+        for(int l=0;l<c.L;l++) for(int i=0;i<c.D;i++){ Ph[o.an1[l]+i]=1; Ph[o.an2[l]+i]=1; }
+        for(int i=0;i<c.D;i++){ Ph[o.nf+i]=1; Ph[b+g.gin+i]=1+0.1f*rnd_normal(); }
+        for(int l=0;l<dc.L;l++) for(int i=0;i<dc.D;i++){ Ph[b+q.an1[l]+i]=1; Ph[b+q.an2[l]+i]=1; }
+        for(int i=0;i<dc.D;i++) Ph[b+q.nf+i]=1+0.1f*rnd_normal();
+        int B=2,N=B*c.T; float*P=(float*)dmalloc(np*4),*G=(float*)dmalloc(np*4),*Gh=(float*)malloc(np*4);
+        rope_tables(&c); GA*a=ga_new(N,1); a->tr=1;
+        int*tok=(int*)malloc(N*4),*tgt=(int*)malloc(N*4),*tokG=(int*)dmalloc(N*4),*tgtG=(int*)dmalloc(N*4);
+        for(int i=0;i<N;i++){ tok[i]=(int)(urand64()%(uint64_t)c.V); tgt[i]=(int)(urand64()%(uint64_t)c.V); }
+        ck(cudaMemcpy(tokG,tok,N*4,cudaMemcpyHostToDevice),"t"); ck(cudaMemcpy(tgtG,tgt,N*4,cudaMemcpyHostToDevice),"t");
+        auto loss=[&](){ ck(cudaMemcpy(P,Ph,np*4,cudaMemcpyHostToDevice),"P"); gpu_forward(P,&o,a,tokG); return gpu_loss(P,&o,a,tgtG,N,NULL); };
+        double l0=loss(); gpu_backward(P,G,&o,a,tokG,tgtG); ck(cudaMemcpy(Gh,G,np*4,cudaMemcpyDeviceToHost),"G");
+        const char*nm[9]={"Win","Wout","gate v","gate b","in-norm","out-norm","deep Wq","deep W1","deep Wg"};
+        size_t blk[9]={b+g.win,b+g.wout,b+g.gv,b+g.gb,b+g.gin,b+q.nf,b+q.wq[0],b+q.w1[dc.lp?dc.lp-1:dc.L-1],b+g.wg};
+        size_t len[9]={(size_t)c.D*dc.D,(size_t)c.D*dc.D,(size_t)dc.D,1,(size_t)c.D,(size_t)dc.D,(size_t)dc.D*dc.D,(size_t)dc.D*dc.F,(size_t)c.dU*dc.D*dc.D};
+        printf("[deepcheck] DEEP=%s LOOP=%s read %s write %s: loss %.6f, %zu params (deep %zu)\n",sh[v][0],sh[v][1],sh[v][2],sh[v][3],l0,np,np-b);
+        double tn=0,td=0;
+        for(int k=0;k<10;k++){ double num=0,den=0;
+            for(int r=0;r<8;r++){ size_t i=k<9?blk[k]+(size_t)(urand64()%(uint64_t)len[k]):o.wq[0]+(size_t)(urand64()%(uint64_t)(c.D*c.D));
+                float s0=Ph[i]; double e=1e-2; Ph[i]=s0+(float)e; double lp=loss(); Ph[i]=s0-(float)e; double lm=loss(); Ph[i]=s0;
+                double fd=(lp-lm)/(2*e); num+=(fd-Gh[i])*(fd-Gh[i]); den+=fd*fd; }
+            tn+=num; td+=den; double re=sqrt(num/(den>0?den:1e-30));
+            /* fp32 loss: the central difference resolves ~1e-5 absolute, so tiny gradients (deep Wq ~5e-5) pass on abs error */
+            double ae=sqrt(num/8); int ok=re<2e-2||ae<5e-6;
+            printf("  %-9s rel err %.2e  abs %.1e  (|fd| %.2e)%s\n",k<9?nm[k]:"trunk Wq0",re,ae,sqrt(den/8),ok?"":"  <-- FAIL");
+            okall&=ok; }
+        printf("  overall rel err %.2e\n",sqrt(tn/(td>0?td:1)));
+        cudaFree(P); cudaFree(G); cudaFree(tokG); cudaFree(tgtG); free(Ph); free(Gh); free(tok); free(tgt); }
+    printf("[deepcheck] %s\n",okall?"PASS":"FAIL"); }
 static void cmd_vrescheck(void){
     Cfg c; preset("nano",&c); c.L=3; c.n_exp=0; c.n_mtp=0; c.T=32; c.win=0; c.full_every=0; cfg_derive(&c);
     gC=c; cuda_init(); g_fp8gemm=0; g_fp16=0; Off o; calc_offsets(&c,&o); t1_setup(&c);
@@ -9686,6 +9941,8 @@ static void cmd_eval(int argc,char**argv){
     double mean=tot/nb;
     printf("\n[eval] val loss %.4f   perplexity %.2f   (%d batches x %d tokens)\n",
            mean, exp(mean), nb, N);
+    if(gC.dL) printf("[deep] block %s\n",g_deep_off>0?"OFF (CUDALM_DEEP_OFF=1 ablation)":"on");
+    deep_stats_print("eval");
     if(can_mask && n_a>0){
         double ma=tot_a/(double)n_a;
         printf("[eval] assistant-only %.4f   perplexity %.2f   (%.1f%% of tokens)\n",
@@ -11351,6 +11608,8 @@ int main(int argc,char**argv){
     if(argc>1 && !strcmp(argv[1],"monitor")){ cmd_monitor(argc,argv); return 0; }   /* before side_apply: argv[2] is a flag */
     if(getenv("LMTUI_CHILD")) setvbuf(stdout,NULL,_IONBF,0);     /* the TUI pipes our output: keep it live */
     if(argc>2 && strcmp(argv[1],"new") && strcmp(argv[1],"bench") && strcmp(argv[1],"data")) side_apply(argv[2]);   /* before any env is read */
+    if(argc>2 && env_i("CUDALM_DEEP",0)>0){ static const char*no[]={"grow","quantize","gguf","hf","logits","lens","lens-tune","ngfold","avg","kdcache","decheck",0};
+        for(int i=0;no[i];i++) if(!strcmp(argv[1],no[i])){ fprintf(stderr,"%s: not supported for a CUDALM_DEEP model yet\n",no[i]); return 1; } }
     if(argc>1 && !strcmp(argv[1],"data")) return cmd_data(argc,argv);
     if(argc>3 && (!strcmp(argv[1],"train") || !strcmp(argv[1],"eval"))){ static char dd[1200]; argv[3]=(char*)data_resolve(argv[3],dd,sizeof dd); }
     /* CUDALM_SEED pins the batch order so two runs see identical data -- the only
@@ -11483,6 +11742,7 @@ int main(int argc,char**argv){
     if(!strcmp(argv[1],"ngfold"))   { cmd_ngfold(argc,argv); return 0; }
     if(!strcmp(argv[1],"kdcache"))  { cmd_kdcache(argc,argv); return 0; }
     if(!strcmp(argv[1],"vrescheck")){ cmd_vrescheck(); return 0; }
+    if(!strcmp(argv[1],"deepcheck")){ cmd_deepcheck(); return 0; }
     if(!strcmp(argv[1],"bench"))    { cmd_bench(argc,argv); return 0; }
     if(!strcmp(argv[1],"grow"))     { return cmd_grow(argc,argv); }
     if(!strcmp(argv[1],"quantize")) { return cmd_quantize(argc,argv); }
