@@ -6146,6 +6146,7 @@ static void deep_stats_print(const char*tag){
     printf("[deep] %s: gate mean %.4f, |g*y| / |x_w| = %.4f (%ld rows)\n",tag,g_dst_g/g_dst_n,sqrt(g_dst_i/(g_dst_x>0?g_dst_x:1)),g_dst_n);
     g_dst_g=g_dst_x=g_dst_i=0; g_dst_n=0; fflush(stdout); }
 #else
+static int g_ndrt=0, g_dinit=0;   /* reset by deepcheck; GPU-only state */
 static void deep_fwd(const float*,const Off*,GA*,int){ fprintf(stderr,"CUDALM_DEEP: GPU build only\n"); exit(1); }
 static void deep_inject(GA*,int){}
 static void deep_bwd(const float*,float*,const Off*,GA*){}
