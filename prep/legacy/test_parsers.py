@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live schema guard for the 4B post-training sources (POSTTRAIN_PLAN.md 3).
+"""Live schema guard for the 4B post-training sources.
 
 The silent-zero-doc bug is always a column-name mismatch: the parser reads a
 column the shard does not have, iterates nothing, and the source contributes 0

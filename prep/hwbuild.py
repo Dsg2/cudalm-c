@@ -1,7 +1,7 @@
-# Builds v3pre-hw from v3pre + LS-Micro2 per-document scores (the HW recipe tested in fdoc/fdec/fscr):
+# Builds v3pre-hw from v3pre + LS-Micro2 per-document scores:
 #   prose sources (ultrafineweb, ufw-l3, cosmopedia-v2, finemath): the higher-loss half of each source's tokens
 #   every other source: a random half of its documents, so v3pre's source shares are kept
-# usage: hwbuild.py <v3pre dir> <fdec dir> <out dir>      val.bin = v3pre's (unfiltered)
+# usage: hwbuild.py <v3pre dir> <scores dir> <out dir>      val.bin = v3pre's (unfiltered)
 import sys, os, json, random, bisect, shutil
 import numpy as np
 from collections import defaultdict

@@ -274,7 +274,7 @@ static int preset(const char*n, Cfg*c){
     /* Sparse MoE + Engram backbone: with 64 experts -> 122.9M total / ~13M active(top-2). */
     else if(!strcmp(n,"s8x")){c->V=8192;c->D=384;c->L=8; c->H=6; c->KV=2;c->F=192; c->T=1024;}
     else if(!strcmp(n,"s8w")){c->V=8192;c->D=384;c->L=8; c->H=6; c->KV=2;c->F=384; c->T=1024;}
-    /* modular base (MODULAR_LLM_PLAN.md): pair with CUDALM_LAYOUT; F = expert width */
+    /* modular base: pair with CUDALM_LAYOUT; F = expert width */
     else if(!strcmp(n,"mod230")){c->V=16384;c->D=512;c->L=12;c->H=8;c->KV=2;c->F=256;c->T=1024;}
     /* base for a hand-set shape (CUDALM_D/L/H/KV/F); defaults = the LS-Micro shape */
     else if(!strcmp(n,"custom")){c->V=16384;c->D=160;c->L=11;c->H=5;c->KV=1;c->F=432;c->T=2048;}
@@ -5262,7 +5262,7 @@ static void ngram_infer(const char*path){
     t1_load(op);
 }
 
-/* ---- Sparse engram (cudalm17, SPARSE_ENGRAM_PLAN P2) ----
+/* ---- Sparse engram (cudalm17) ----
  * S=n_orders*H hashed sub-tables, each a row range [s*Rp, s*Rp+prime_s) of the
  * one g_ng table (so q4/fold/optimizer state are shared with the ngram code).
  * Per position the S rows are concatenated (S*De), projected by a per-point Wv

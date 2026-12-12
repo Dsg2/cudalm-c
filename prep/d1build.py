@@ -1,5 +1,5 @@
 # Full-scale corpus for a docsel recipe (Stage 2 decays): base[+extraN...] over ALL v3pre docs scored by LS-Micro2.
-#   d1build.py <v3pre dir> <fdec dir> <extra dir> <out dir> <recipe> [tokens=1.8e9] [seed=2027]
+#   d1build.py <v3pre dir> <scores dir> <extra dir> <out dir> <recipe> [tokens=1.8e9] [seed=2027]
 # base: HW* variant as in docsel.py (filtered sources keep a random sample of their higher-loss half, others random docs;
 # shares = v3pre source tokens x multiplier). Extras: N% of tokens from <extra dir>/<name>.bin, capped at 4 passes.
 import sys, os, json, random, bisect, shutil, re

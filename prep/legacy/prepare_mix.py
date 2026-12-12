@@ -48,7 +48,7 @@ MAX_REPEAT    = float(os.environ.get("MIX_MAX_REPEAT", "2.0"))  # cap oversampli
 SEED          = 0
 INCLUDE_WIKIPEDIA = os.environ.get("MIX_WIKIPEDIA", "") == "1"   # +420MB parquet
 
-# Post-training modes (see POSTTRAIN_PLAN.md).
+# Post-training modes.
 #   MIX_REUSE_TOK=<tokenizer.json>  reuse an existing tokenizer instead of training
 #     a fresh BPE. MANDATORY when continuing an existing checkpoint: a retrained BPE
 #     silently remaps token<->text and corrupts the model (V stays 8192, so `train`
@@ -60,7 +60,7 @@ INCLUDE_WIKIPEDIA = os.environ.get("MIX_WIKIPEDIA", "") == "1"   # +420MB parque
 REUSE_TOK = os.environ.get("MIX_REUSE_TOK", "").strip()
 STREAM    = os.environ.get("MIX_STREAM", "") == "1"
 
-# Post-training mix (POSTTRAIN_PLAN.md 2): 4B unique tokens, quality over volume.
+# Post-training mix: 4B unique tokens, quality over volume.
 # Dominated by clean web/edu prose + synthetic textbook/math, which the 1B mix
 # lacked entirely -- that mix was all instruction/chat/tool turns and never taught
 # broad world knowledge, so MMLU stayed at chance. Every source here is large

@@ -178,15 +178,6 @@
 
 ## 2026-10-29
 
-- Drop references to private notes from d1build.py and the changelog
-
-## 2026-10-29
-
-- Add _PLAN.md, II_*.md, *Training Analysis.md to .gitignore
-- Update .gitignore with new ignore patterns
-
-## 2026-10-29
-
 - README.md: document cudalm lens-tune command
 - cpu_kern.h: add k_logsm and k_kld kernels
 - cudalm.cu: add blk_reduce, lens_src, tl_apply, tl_load, lens_open, lens_gpu, and cmd_lens_tune
@@ -206,15 +197,6 @@
 
 - Add cmd_ngfold() to cudalm.cu
 - Add ngfold entry to cudalm main()
-- Add ngfold.ps1 and scripts/ngfold.ps1
-- Add scripts/ngrec.ps1
-
-## 2026-10-27
-
-- New file: scripts/stage4.ps1
-- Implements stage4 logic: waits for stage3, runs loop arm and LS-Micro3-D1lr evaluation
-- Uses environment variables for paths and seeds
-- Outputs results to stage4.res
 
 ## 2026-10-27
 
@@ -223,29 +205,23 @@
 
 ## 2026-10-26
 
-- update(queue): adjust benchmark rows
-
-## 2026-10-26
-
 - Update k_kd_adj to accept rn parameter and compute renormalised mass
 - Add HWR5/HWR9 entries to prep/docsel.py for KD arms
-- Add new scripts/kdfix.ps1 for KD rerun with build 20o
 
 ## 2026-10-26
 
 - Add CUDALM_KD env flag and kdcache.py script
 - Update cudalm.cu with kd_adj, k_topk_row, vres, kd, kdcache functions
-- Update prep scripts: gate, d1build, docsel, gate, hwbuild
-- Update scripts: fdoc, master, stage3
+- Update prep scripts: d1build, docsel, hwbuild
 
 ## 2026-10-26
 
 - Add CUDALM_EVAL_SPANS flag to cudalm.cu for per-document scoring
-- Add prep/docsel.py and prep/fdocsum.py for arm selection and replicate reporting
+- Add prep/docsel.py for document-level corpus selection
 
 ## 2026-10-25
 
-- Add filtering plan and new pipeline scripts
+- Add new data pipeline scripts
 
 ## 2026-10-25
 
