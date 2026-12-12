@@ -1,0 +1,9 @@
+{
+  "LS2.5-108M-A17M-Base": {"label": "LS2.5-108M-A17M-Base", "hellaswag": 28.24, "arc_easy": 36.66, "arc_challenge": 23.21, "piqa": 57.40, "lambada": 17.89, "arithmark": 37.00, "ii": 9.89, "density": 0.231},
+  "LS-Micro-Base": {"label": "LS-Micro-Base (11.49M)", "hellaswag": 27.41, "arc_easy": 34.72, "arc_challenge": 21.93, "piqa": 54.84, "lambada": 11.06, "arithmark": 35.50, "ii": 7.24, "density": 0.909},
+  "LS3-Micro-Base": {"label": "LS3-Micro-Base (9.97M)", "hellaswag": 27.31, "arc_easy": 34.76, "arc_challenge": 23.29, "piqa": 57.34, "lambada": 12.87, "arithmark": 38.90, "ii": 9.64, "density": 1.290},
+  "LS3-Micro-Dense-Base": {"label": "LS3-Micro-Dense-Base (9.89M)", "hellaswag": 28.53, "arc_easy": 39.27, "arc_challenge": 20.31, "piqa": 56.58, "lambada": 16.15, "arithmark": 47.50, "ii": 11.99, "density": 1.212},
+  "LS3-300M-A18M-Base": {"label": "LS3-300M-A18M-Base (298M A18M)", "hellaswag": 30.31, "arc_easy": 44.28, "arc_challenge": 23.98, "piqa": 60.39, "lambada": 17.56, "arithmark": 38.80, "ii": 14.53, "density": 0.198},
+  "LS4-200M-A50M-Base": {"label": "LS4-200M-A50M-Base (200M A50M)", "hellaswag": 30.38, "arc_easy": 46.93, "arc_challenge": 23.89, "piqa": 60.66, "lambada": 18.55, "arithmark": 35.40, "ii": 14.08, "density": 0.141},
+  "LS4-200M-A50M-Instruct-Preview": {"label": "LS4-200M-A50M-Instruct-Preview (200.54M A49.21M)", "hellaswag": 29.30, "arc_easy": 44.65, "arc_challenge": 24.83, "piqa": 60.45, "lambada": 20.65, "arithmark": 36.10, "ii": 13.49, "density": 0.136}
+}

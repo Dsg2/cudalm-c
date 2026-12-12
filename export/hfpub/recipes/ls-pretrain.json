@@ -1,0 +1,37 @@
+{
+  "license": "apache-2.0",
+  "language": ["en"],
+  "pipeline_tag": "text-generation",
+  "hf_datasets": ["HuggingFaceFW/fineweb-edu", "openbmb/Ultra-FineWeb", "openbmb/Ultra-FineWeb-L3", "HuggingFaceTB/cosmopedia",
+                  "nvidia/OpenMathInstruct-2", "HuggingFaceTB/finemath", "ajibawa-2023/Education-College-Students",
+                  "ajibawa-2023/Education-High-School-Students", "ajibawa-2023/Education-Young-Children"],
+  "datasets": {
+    "Stage A (warmup and stable)": [
+      "HuggingFaceFW/fineweb-edu (8 shards, 7.2B tokens), ODC-By-1.0",
+      "openbmb/Ultra-FineWeb, data/ultrafineweb_en (40 parts, 2.4B), ODC-By-1.0",
+      "openbmb/Ultra-FineWeb-L3, qa (11 shards, 4B), Apache-2.0",
+      "openbmb/Ultra-FineWeb-L3, multi_style (9 shards, 2.6B), Apache-2.0",
+      "HuggingFaceTB/cosmopedia, data/web_samples_v2 (30 shards, 0.6B), Apache-2.0",
+      "openbmb/Ultra-FineWeb-L3, multi_style (30 shards sifted from older corpus, 0.611B), ODC-By-1.0",
+      "nvidia/OpenMathInstruct-2, refs/convert/parquet, default/train (8 shards, 1.5B), CC-BY-4.0",
+      "HuggingFaceTB/finemath, finemath-4plus (40 shards, 1B), ODC-By-1.0",
+      "ajibawa-2023/Education-College-Students, refs/convert/parquet (2 shards, 0.3B), Apache-2.0",
+      "ajibawa-2023/Education-High-School-Students, refs/convert/parquet (2 shards, 0.3B), Apache-2.0",
+      "ajibawa-2023/Education-Young-Children, refs/convert/parquet (2 shards, 0.2B), Apache-2.0",
+      "HuggingFaceTB/cosmopedia: stanford, openstax, khanacademy (16 shards, 0.2B), Apache-2.0",
+      "arithb: (self generated grade school level arithmetics, 0.9B), Self"],
+    "Stage B (decay) on train splits": [
+      "Rowan/hellaswag, default, train",
+      "ARC-Easy, ARC-Challenge: allenai/ai2_arc, ARC-Easy and ARC-Challenge, train",
+      "github.com/ybisk/ybisk.github.io, master/piqa/data/train.jsonl and train-labels.lst",
+      "allenai/openbookqa, additional, train",
+      "allenai/sciq, default, train",
+      "tau/commonsense_qa, default, train",
+      "allenai/winogrande, winogrande_xl, train"]
+  },
+  "ext_note": "SciQ, OpenBookQA and CommonsenseQA train splits are in the Stage B mix; SIQA, SWAG and BLiMP are not.",
+  "compare": ["LS2.5-108M-A17M-Base", "LS-Micro-Base", "LS3-Micro-Base", "LS3-Micro-Dense-Base", "LS3-300M-A18M-Base", "LS4-200M-A50M-Base"],
+  "example_tokens": 120,
+  "examples": [{"prompt": "Do you like pineapple on pizza?", "temp": 0.2},
+               {"prompt": "How can I turn a chess piece into a stack of 100 dollar bills?", "temp": 0.7}]
+}

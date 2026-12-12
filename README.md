@@ -364,6 +364,29 @@ out = m.generate(ids, max_new_tokens=64, stop_strings=["<|user|>"], tokenizer=to
   ≥ 99.9% of picks agree, the per-item margins correlate at 1.000, and the index is 14.10 byte-normalised (13.99 with
   lm-eval's `acc_norm`) vs cudalm's 14.08. Without EOT it is 13.69, and 91–98% of picks agree.
 
+### Publishing to the Hugging Face Hub (`export\hfpub.py`)
+
+`hfpub.py` stages a checkpoint and a filled-in model card, and uploads them only when asked:
+
+```
+python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--hf fp32|bf16|q8] [--check cudalm_cpu.exe]
+                        [--ext] [--no-opt] [--rebench] [--rerun] [--push] [--private]
+```
+
+- It copies (hard-links) `<model>.bin`, `.bin.env` and `.bin.opt*` into `hfpub\<name>\<name>\`, renamed to the card
+  name. `--no-opt` leaves out the optimizer state.
+- `--hf` adds a transformers export at the repo root (`cudalm hf`; `q8` also runs `hf_q8.py` and uploads only the int8
+  weights). `--check` runs `hf_check.py` against a CPU build first.
+- It fills `export\hfpub\card.md` (`{{key}}` slots). Generated: front matter, file list with sizes, the benchmark table
+  (`lmeval core`, or all 12 tasks with `--ext`, plus the comparison rows named in the recipe from
+  `export\hfpub\scores.json`, best per column in bold, density = II / sqrt(active M × total M)), the spec table from
+  `cudalm info`, the training table (a stage with `"run": "auto"` reads `<model>.bin.run` and the LR from `.env`),
+  sample outputs from `cudalm run`, and usage. Hand-written in the recipe JSON (which may `"include"` a shared one):
+  title, intro, images, dataset lists, earlier stages, example prompts.
+- lmeval results and examples are cached in `hfpub\_work\<name>\` (`--rebench`, `--rerun` redo them).
+- Without `--push` it stops after staging so you can read `hfpub\<name>\README.md`. `--push` needs `hf auth login`,
+  creates the repo if needed (`--private`), uploads the folder, and adds the model's row to `scores.json`.
+
 ## Layout
 
 | Path | What |

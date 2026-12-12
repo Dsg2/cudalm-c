@@ -1,0 +1,16 @@
+{
+  "include": "ls-pretrain.json",
+  "family": "LS3-Micro-Dense",
+  "variant": "Base (completed pretrain cudalm checkpoint)",
+  "title": "LS3-Micro-Dense: First dense model in the LS family.",
+  "hf_datasets": ["openbmb/Ultra-FineWeb-L3", "HuggingFaceFW/fineweb-edu"],
+  "images": [{"url": "https://cdn-uploads.huggingface.co/production/uploads/691aa5bf8411a45dc9e761c3/ezAUaWFkRTVfD4Y-1n-yh.png", "width": 900},
+             {"url": "https://cdn-uploads.huggingface.co/production/uploads/691aa5bf8411a45dc9e761c3/2c_BenV3NKVLy1qfNaMHv.png", "width": 900}],
+  "intro": "With the help of a significantly bigger and curated dataset, LS3-Micro-Dense is able to achieve significant gains in LAMBADA, ARC-E and ArithMark. ARC-C remains below chance, while HellaSwag stays largely flat.",
+  "compare": ["LS2.5-108M-A17M-Base", "LS-Micro-Base", "LS3-Micro-Base"],
+  "vocab_note": "digits singular",
+  "stages": [
+    {"name": "Stage A (stable)", "steps": 228127, "tokens": 14.951e9, "lr": "1.05e-3 held, 1,000-step warmup", "time": "33 h, 128k tok/s"},
+    {"name": "Stage B (cooldown)", "run": "auto", "time": "8.3 h, 133k tok/s"}
+  ]
+}
