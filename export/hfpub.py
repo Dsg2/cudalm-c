@@ -203,17 +203,21 @@ def main():
     else:
         spec += [(k[:1].upper() + k[1:] + (" params" if k in ("backbone", "total", "active") else ""), f"{v:,}")
                  for k, v in P.items() if v]
+    notes = rec.get("spec_notes", {})   # e.g. {"Ngram": "(Q4)"}
+    spec = [(k, f"{v} {notes[k]}" if k in notes else v) for k, v in spec]
     specs = "| Model Specs | # |\n| --- | --- |\n" + "\n".join(f"| {k} | {v} |" for k, v in spec)
 
-    # training summary: stage columns; a "run": "auto" stage reads <model>.bin.run (start/end/tokens) and .env (LR)
+    # training summary: stage columns; "run": "auto" reads <model>.bin.run (start/end/tokens) and .env (LR),
+    # "run": "<other model>" reads models/<other model>.bin.run (e.g. the stage-A checkpoint)
     stages, tot_tok = [], 0
     for g in rec.get("stages", []):
         g = dict(g)
-        if g.get("run") == "auto" and os.path.exists(mbin + ".run"):
-            r = dict(re.findall(r"(\w+)=(\S+)", open(mbin + ".run").read()))
+        rp = mbin + ".run" if g.get("run") == "auto" else os.path.join(ROOT, "models", f"{g.get('run')}.bin.run")
+        if g.get("run") and os.path.exists(rp):
+            r = dict(re.findall(r"(\w+)=(\S+)", open(rp).read()))
             g.setdefault("steps", int(r["end"]) - int(r["start"])); g.setdefault("total_steps", int(r["end"]))
             g.setdefault("tokens", int(r["tokens"]))
-            if "lr" not in g and "CUDALM_LR" in env:
+            if "lr" not in g and "CUDALM_LR" in env and g["run"] == "auto":
                 lr = env["CUDALM_LR"]; lo = re.sub(r"e([+-])0*(\d)", lambda m: "e" + m.group(1).strip("+") + m.group(2),
                                              f"{float(lr) * float(env.get('CUDALM_LR_MIN', 0.1)):.2g}")
                 g["lr"] = f"{lr} falling to {lo}"

@@ -1,0 +1,17 @@
+{
+  "include": "ls-pretrain.json",
+  "family": "LS4-200M-A50M",
+  "variant": "Base (completed pretrain cudalm checkpoint)",
+  "title": "LS4-200M-A50M-Base",
+  "label": "LS4-200M-A50M-Base (200.54M A49.21M)",
+  "images": [{"url": "https://cdn-uploads.huggingface.co/production/uploads/691aa5bf8411a45dc9e761c3/I4RtmtwkUKD1EscEG2IDO.png", "width": 450},
+             {"url": "https://cdn-uploads.huggingface.co/production/uploads/691aa5bf8411a45dc9e761c3/81L9gVH_4n6djnuLyP8_Z.png", "width": 800}],
+  "intro": "LS4-200M-A50M-Base is the pretrained base of the LS4 family: a wider, shallower sparse MoE than LS3-300M-A18M (D224 x 16 layers, 8 experts with top-3 routing) with a 16k vocabulary and a Q4 n-gram table, trained on ~15B tokens. It has the best HellaSwag, ARC-E and PIQA in the LS family, and is the starting point for [LS4-200M-A50M-Instruct-Preview](https://huggingface.co/Dsg2/LS4-200M-A50M-Instruct-Preview).",
+  "compare": ["LS2.5-108M-A17M-Base", "LS3-Micro-Dense-Base", "LS3-300M-A18M-Base", "LS4-200M-A50M-Instruct-Preview"],
+  "vocab_note": "single digits",
+  "spec_notes": {"Ngram": "(Q4)"},
+  "stages": [
+    {"name": "Stage A (stable)", "run": "LS4-200M-A50M", "lr": "1.05e-3 held, 1,000-step warmup", "time": "98 h, 33.5k tok/s"},
+    {"name": "Stage B (cooldown)", "run": "auto", "time": "28 h, 31.8k tok/s"}
+  ]
+}
