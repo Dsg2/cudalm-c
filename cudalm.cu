@@ -7322,7 +7322,7 @@ static const EnvReg g_envreg[]={
  {"CUDALM_SAVE_MIN","30","train","checkpoint every N minutes (+ at keep/bench steps); 0 = step cadence",1},
  {"CUDALM_SAVE_EVERY","","train","checkpoint every N steps (>=10) instead of by time",1},
  {"CUDALM_BENCH_EVERY","10000","train","lmeval the checkpoint every N steps (0 = off) -> <model>.bench.tsv",0},
- {"CUDALM_BENCH_TASKS","all","train","bench tasks (default all: hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark)",0},
+ {"CUDALM_BENCH_TASKS","all","train","bench tasks: all | core (hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark) | ext (sciq,openbookqa,commonsense_qa,siqa,swag,blimp) | comma list",0},
  {"CUDALM_BENCH_N","0","train","items per bench task (0 = full sets)",0},
  {"CUDALM_BENCH_CHILD","0","train","1 = bench in a child `cudalm lmeval` (old path, needs a second model copy in VRAM)",1},
  {"CUDALM_KEEP_EVERY","20000","train","keep *_itN snapshots every N (0 = off)",0},
@@ -8623,6 +8623,10 @@ static void cmd_lmeval_vs(int argc,char**argv){
 static void le_unescape(char*s){ char*w=s; for(char*r=s;*r;r++){ if(*r=='\\'&&r[1]){ r++; *w++=*r=='n'?'\n':*r=='t'?'\t':*r; } else *w++=*r; } *w=0; }
 /* lmeval scoring on a device setup that already exists: P/o/a/tokG/tgtG hold >= N rows and gC is the model.
  * gC.T is changed per task (the caller restores it). tl is a writable task list; quiet prints nothing per task. */
+#define LE_CORE "hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark"
+#define LE_EXT "sciq,openbookqa,commonsense_qa,siqa,swag,blimp"
+/* task list aliases: all = core + ext; core = the intelligence-index set; ext = 22t extra small-model tasks */
+static const char* le_tasks(const char*ts){ return !ts||!*ts||!strcmp(ts,"all")?LE_CORE "," LE_EXT:!strcmp(ts,"core")?LE_CORE:!strcmp(ts,"ext")?LE_EXT:ts; }
 typedef struct { char sum[16][260]; int ns; double ix,mi; } LeRes;
 static void lmeval_core(const char*tag,const float*P,const Off*o,GA*a,int*tokG,int*tgtG,int N,Tok*tk,char*tl,int nmax,int Tm,int quiet,LeRes*R){
     char bdd[1100]; const char*bd=getenv("CUDALM_BENCH_DIR");
@@ -8821,7 +8825,7 @@ static double train_bench(const char*mpath,int it,double ep){
     snprintf(ipath,sizeof ipath,"%s" PSEP "it%d.tsv",idir,it); lm_setenv("CUDALM_LMEVAL_ITEMS",ipath);
     if(g_tb.a && !env_i("CUDALM_BENCH_CHILD",0)){   /* in-process: the training weights, ngram table and activations */
         char tl[1024]; int Tm=64; while(Tm*2<=1024&&Tm*2<=gC.T) Tm*=2;
-        snprintf(tl,sizeof tl,"%s",ts&&*ts&&strcmp(ts,"all")?ts:"hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark");
+        snprintf(tl,sizeof tl,"%s",le_tasks(ts));
         printf("[bench] iter %d (ep %.2f): lmeval on %s (in-process) ...\n",it,ep,mpath); fflush(stdout);
         Cfg sc=gC; int str=g_tb.a->tr, smt=g_moe_train, sf8=g_fp8gemm, snk=g_nkeep;
         g_tb.a->tr=0; g_moe_train=0; g_fp8gemm=0; g_nkeep=0;    /* the same paths as cudalm lmeval */
@@ -10164,7 +10168,7 @@ static void cmd_chatbench(int argc,char**argv){
     printf("[chatbench] done in %.1fs\n",wall()-t0);
 }
 
-/* ===================== lmeval (HellaSwag / ARC-Easy / PIQA / LAMBADA) =====
+/* ===================== lmeval (HellaSwag / ARC / PIQA / LAMBADA / ArithMark + SciQ / OBQA / CSQA / SIQA / SWAG / BLiMP) =====
  * Zero-shot, lm-eval-harness prompt formats; lmeval_prep.py writes <dir>/<task>.tsv:
  *   gold \t context \t cont0 \t cont1 ...      (\n \t \\ escaped)
  * >1 continuation: acc = argmax sum logP, acc_norm = argmax logP/bytes.
@@ -10173,7 +10177,9 @@ static void cmd_chatbench(int argc,char**argv){
  * to T; T = per-task pow2 >= longest, rows per forward = N/T (one GA, fixed N). */
 static void cmd_lmeval(int argc,char**argv){
     if(argc<3){ fprintf(stderr,"usage: cudalm lmeval <name|model.bin> [tasks|all] [n=all] [Tmax=1024]\n"
-        "  tasks: comma list of hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark (files $CUDALM_BENCH_DIR/<task>.tsv, default dir bench)\n"
+        "  tasks: all | core | ext | comma list (files $CUDALM_BENCH_DIR/<task>.tsv, default dir bench)\n"
+        "         core = hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark\n"
+        "         ext  = sciq,openbookqa,commonsense_qa (cloze),siqa,swag,blimp (67 paradigms; its metric is acc, not acc_norm)\n"
         "         or .tsv paths; n>0 scores only the first n items of each task\n"
         "  ends with the Open SLM intelligence index (acc_norm, chance-normalised:\n"
         "  (HellaSwag + mean(ARC-E,ARC-C) + PIQA + 0.65 ArithMark-3) / 3.65; missing tasks drop out, >=2 needed)\n"
@@ -10183,7 +10189,7 @@ static void cmd_lmeval(int argc,char**argv){
     FILE*e=fopen(path,"rb"); if(e)fclose(e); else snprintf(path,sizeof(path),"%s",argv[2]);
     Cfg c; Tok*tk=NULL; float*Ph=model_load_full(path,&c,&tk);
     if(!tk){ fprintf(stderr,"model has no tokenizer (untrained?)\n"); exit(1); }
-    char tl[1024]; snprintf(tl,sizeof tl,"%s",argc>3&&strcmp(argv[3],"all")?argv[3]:"hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark");
+    char tl[1024]; snprintf(tl,sizeof tl,"%s",le_tasks(argc>3?argv[3]:NULL));
     int nmax=argc>4?atoi(argv[4]):0, Tm=64, Tq=argc>5?atoi(argv[5]):1024; if(Tq>c.T) Tq=c.T;
     while(Tm*2<=Tq) Tm*=2;
     int N=Tm>16384?Tm:16384, en=env_i("CUDALM_LMEVAL_N",0);
@@ -11709,7 +11715,7 @@ int main(int argc,char**argv){
         "  cudalm probe    <name> <prompts.txt> [ntok] [temp] [topk]\n"
         "  cudalm bench    <preset> [iters] [batch]\n"
         "  cudalm chatbench <name> <bench.txt> [ngen] [temp] [topp] [reppen] [nsamp] [T]\n"
-        "  cudalm lmeval   <name> [hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark|all] [n] [Tmax]\n"
+        "  cudalm lmeval   <name> [all|core|ext|task,task,...] [n] [Tmax]\n"
         "  cudalm lmeval-vs <A.items.tsv> <B.items.tsv>   paired per-item comparison of two lmeval dumps\n"
         "  cudalm lens     <name> <data_dir|\"text\"> [tokens=16384] [T=1024]   logit lens: every layer read out through the head\n"
         "  cudalm lens-tune <name> <data_dir> [steps=500] [tokens/step=8192] [T=1024]   train the tuned lens (<model>.tlens)\n"

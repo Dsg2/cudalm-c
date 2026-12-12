@@ -1,7 +1,8 @@
 # Download (if missing) and convert the lmeval benchmarks into cudalm lmeval .tsv files
 # (prompt formats follow lm-eval-harness). Usage: python lmeval_prep.py <bench_dir>
+# sciq/openbookqa/commonsense_qa(cloze)/siqa/swag/blimp follow lm-eval-harness too (blimp: empty context, good vs bad)
 # line: gold \t context \t cont0 \t cont1 ...   (one cont = greedy/ppl task); \n,\t,\\ escaped
-import json, re, sys, os, urllib.request
+import json, re, sys, os, urllib.request, zipfile
 import pyarrow.parquet as pq
 
 d = sys.argv[1] if len(sys.argv) > 1 else "."
@@ -15,12 +16,29 @@ SRC = {
     "piqa_valid-labels.lst": "https://raw.githubusercontent.com/ybisk/ybisk.github.io/master/piqa/data/valid-labels.lst",
     "lambada_test.jsonl": "https://openaipublic.blob.core.windows.net/gpt-2/data/lambada_test.jsonl",
 }
-for name, url in SRC.items():
+HF = "https://huggingface.co/datasets/%s/resolve/refs%%2Fconvert%%2Fparquet/%s/0000.parquet"
+SRC.update({
+    "sciq_test.parquet": HF % ("allenai/sciq", "default/test"),
+    "obqa_test.parquet": HF % ("allenai/openbookqa", "main/test"),
+    "csqa_val.parquet": HF % ("tau/commonsense_qa", "default/validation"),
+    "swag_val.parquet": HF % ("allenai/swag", "regular/validation"),
+    "socialiqa-train-dev.zip": "https://storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip",
+})
+def get(name, url):
     p = os.path.join(d, name)
     if not os.path.exists(p):
         print("download", url, flush=True)
         urllib.request.urlretrieve(url, p + ".part")
         os.replace(p + ".part", p)
+    return p
+for name, url in SRC.items(): get(name, url)
+os.makedirs(os.path.join(d, "blimp"), exist_ok=True)     # BLiMP: 67 paradigms, one parquet each
+bl = os.path.join(d, "blimp", "configs.txt")
+if not os.path.exists(bl):
+    js = json.load(urllib.request.urlopen("https://datasets-server.huggingface.co/parquet?dataset=nyu-mll/blimp"))
+    open(bl, "w").write("\n".join(sorted({f["config"] for f in js["parquet_files"]})) + "\n")
+blimp = open(bl).read().split()
+for c in blimp: get(os.path.join("blimp", c + ".parquet"), HF % ("nyu-mll/blimp", c + "/train"))
 
 esc = lambda s: s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
 def out(name, rows):
@@ -62,3 +80,17 @@ for ln in open(os.path.join(d, "lambada_test.jsonl"), encoding="utf-8"):
     c, w = json.loads(ln)["text"].rsplit(" ", 1)
     rows.append((0, c, [" " + w]))
 out("lambada.tsv", rows)
+
+pqrows = lambda n: pq.read_table(os.path.join(d, n)).to_pylist()
+out("sciq.tsv", [(3, r["support"].lstrip() + "\nQuestion: " + r["question"] + "\nAnswer:",
+                  [" " + r[k] for k in ("distractor1", "distractor2", "distractor3", "correct_answer")]) for r in pqrows("sciq_test.parquet")])
+out("openbookqa.tsv", [(r["choices"]["label"].index(r["answerKey"].strip()), r["question_stem"],
+                        [" " + t for t in r["choices"]["text"]]) for r in pqrows("obqa_test.parquet")])
+out("commonsense_qa.tsv", [(r["choices"]["label"].index(r["answerKey"]), "Question: " + r["question"] + "\nAnswer:",   # cloze form
+                            [" " + t for t in r["choices"]["text"]]) for r in pqrows("csqa_val.parquet")])
+out("swag.tsv", [(int(r["label"]), r["startphrase"], [" " + r["ending%d" % i] for i in range(4)]) for r in pqrows("swag_val.parquet")])
+z = zipfile.ZipFile(os.path.join(d, "socialiqa-train-dev.zip"))
+zr = lambda suf: z.read(next(n for n in z.namelist() if n.endswith(suf))).decode("utf-8").splitlines()
+out("siqa.tsv", [(int(g) - 1, "Q: " + r["context"] + " " + r["question"] + "\nA:", [" " + r["answer" + x] for x in "ABC"])
+                 for r, g in zip(map(json.loads, zr("dev.jsonl")), zr("dev-labels.lst"))])
+out("blimp.tsv", [(0, "", [r["sentence_good"], r["sentence_bad"]]) for c in blimp for r in pqrows(os.path.join("blimp", c + ".parquet"))])

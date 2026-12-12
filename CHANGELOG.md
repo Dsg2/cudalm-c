@@ -2,6 +2,11 @@
 
 ## Unreleased - 2026-12-04
 
+- **lmeval: six more small-model tasks (`ext`).** SciQ (test, with support passage), OpenBookQA (test), CommonsenseQA
+  (validation, cloze form), SIQA (dev), SWAG (validation) and BLiMP (all 67 paradigms, 67,000 pairs; empty context,
+  good vs bad sentence, report `acc`). Prompts follow lm-eval-harness. `lmeval_prep.py` fetches and converts them on
+  first use. Task lists accept `all` (core + ext, the default for `lmeval` and `CUDALM_BENCH_TASKS`), `core` (the
+  previous six) or `ext`. The intelligence and margin indexes still use only the core tasks.
 - **Deep side block (experimental, `CUDALM_DEEP=n`).** A thin n-layer transformer (`CUDALM_DEEP_D/_H/_KV/_F`, optionally
   looped with `CUDALM_DEEP_LOOP`) reads the residual after layer `CUDALM_DEEP_READ` and adds its output into the input of
   layer `CUDALM_DEEP_WRITE`. Options: per-token gate or ungated (`CUDALM_DEEP_GATE`), Wout init (`CUDALM_DEEP_WOUT`),

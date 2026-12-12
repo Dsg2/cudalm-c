@@ -127,7 +127,9 @@ cudalm train     <name> <corpus> [epochs]
 cudalm eval      <name> <corpus> [batches] [batch_size]
 cudalm run       <name|model.bin> ["prompt"] [n] [temp] [topk]
 cudalm chatbench <name> <bench.txt> [ngen] [temp] [topp] [reppen] [nsamp]
-cudalm lmeval    <name> [hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark|all] [n] [Tmax]
+cudalm lmeval    <name> [all|core|ext|task,task,...] [n] [Tmax]
+                                                     core = hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark
+                                                     ext  = sciq,openbookqa,commonsense_qa,siqa,swag,blimp
 cudalm lmeval-vs <A.items.tsv> <B.items.tsv>       paired per-item comparison of two lmeval dumps
 cudalm lens      <name> <data_dir|"text"> [tokens=16384] [T=1024]
                                                      logit lens: the residual stream after the embedding, each attention
@@ -224,8 +226,9 @@ cudalm train mymodel data\anneal 1
 every N steps of the stage, and once more at the end. It runs in-process on the training weights and buffers
 (no second copy of the model in VRAM; same scores as `lmeval`; `CUDALM_BENCH_CHILD=1` uses the old child process); training waits, and that time
 is left out of tok/s. It prints the Open SLM index with per-task scores and appends a row to `models\<name>.bin.bench.tsv`.
-By default it runs every task (HellaSwag, ARC-E, ARC-C, PIQA, LAMBADA, ArithMark) on its full set; `CUDALM_BENCH_TASKS`
-(comma list) and `CUDALM_BENCH_N` (items per task) narrow it. Each bench also saves its per-item dump to
+By default it runs every task on its full set: core (HellaSwag, ARC-E, ARC-C, PIQA, LAMBADA, ArithMark) and ext (SciQ,
+OpenBookQA, CommonsenseQA, SIQA, SWAG, BLiMP); ext roughly triples the bench time. `CUDALM_BENCH_TASKS`
+(`core`, `ext` or a comma list) and `CUDALM_BENCH_N` (items per task) narrow it. Each bench also saves its per-item dump to
 `models\<name>.bin.items\it<N>.tsv`, prints the paired comparison with the previous bench, and adds the margin index as
 the last column of `bench.tsv`.
 

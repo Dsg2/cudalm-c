@@ -68,7 +68,8 @@ static const TCmd T_CMDS[]={
    {"bench every","10000",F_ENV,"CUDALM_BENCH_EVERY",0,0,"0 = off (default 10000). N = every N steps of this stage, lmeval the checkpoint just saved (training waits,\n"
     "the time is left out of tok/s) and log the index + per-task scores to models" PSEP "<name>.bin.bench.tsv. Also runs at the end."},
    {" bench items","0",F_ENV,"CUDALM_BENCH_N",0,0,"Items per task (0 = full sets, the default).\n"
-    "Tasks: CUDALM_BENCH_TASKS (default all: hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark)."}}},
+    "Tasks: CUDALM_BENCH_TASKS = all (default) | core (hellaswag,arc_easy,arc_challenge,piqa,lambada,arithmark)\n"
+    "| ext (sciq,openbookqa,commonsense_qa,siqa,swag,blimp) | comma list."}}},
  {"run","Generate","sample one continuation of a prompt",
   {{"model","",F_MODEL},{"prompt","Once upon a time",F_TEXT},{"tokens","120",F_TEXT},{"temp","0.8",F_TEXT},{"top-k","40",F_TEXT}}},
  {"serve","Serve","HTTP /completion server for the model (used by agentenv)",
