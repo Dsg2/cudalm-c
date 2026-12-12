@@ -11633,13 +11633,16 @@ static void cmd_selftest(void){
 
 #include "tui.cuh"
 #include "monitor.cuh"
+#include "remote.cuh"
 
 /* the folders cudalm looks in beside the exe (models, data root, bench tasks, TUI logs); mkdir is a no-op if present */
 static void ensure_dirs(void){ static const char*sub[]={"models","data","bench","logs"}; char p[800];
     for(int i=0;i<4;i++){ snprintf(p,sizeof p,"%.700s" PSEP "%s",exe_dir(),sub[i]); lm_mkdir(p); } }
 int main(int argc,char**argv){
+    rm_child_stdio();           /* a `cudalm remote` session: stdio = its pseudo console */
     ensure_dirs();
     if(argc>1 && !strcmp(argv[1],"monitor")){ cmd_monitor(argc,argv); return 0; }   /* before side_apply: argv[2] is a flag */
+    if(argc>1 && !strcmp(argv[1],"remote")) return cmd_remote(argc,argv);
     if(getenv("LMTUI_CHILD")) setvbuf(stdout,NULL,_IONBF,0);     /* the TUI pipes our output: keep it live */
     if(argc>2 && strcmp(argv[1],"new") && strcmp(argv[1],"bench") && strcmp(argv[1],"data")) side_apply(argv[2]);   /* before any env is read */
     if(argc>2 && env_i("CUDALM_DEEP",0)>0){ static const char*no[]={"grow","quantize","gguf","hf","logits","lens","lens-tune","ngfold","avg","kdcache","decheck",0};
@@ -11737,6 +11740,7 @@ int main(int argc,char**argv){
         "  cudalm run      <name|model.bin> [\"prompt\"] [n] [temp] [topk]\n"
         "  cudalm serve    <name|model.bin> [port=8090]   (HTTP /completion, /logprob for external benches)\n"
         "  cudalm monitor  [--port 8091] [--bind ip] [--token-file f]   (read-only HTTP view of training runs; no GPU)\n"
+        "  cudalm remote   [--port 8092] [--bind ip] [--key-file f] | --new-key   (the TUI over the network; client tools/cudalmrc.c)\n"
         "  cudalm train    <name> <data_dir> [epochs]\n"
         "  cudalm eval     <name> <data_dir> [batches] [batch_size]\n"
         "  cudalm probe    <name> <prompts.txt> [ntok] [temp] [topk]\n"

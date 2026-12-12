@@ -151,9 +151,35 @@ cudalm serve     <name> [port=8090]                  HTTP /completion for agente
                                                      "num_first":1 forces a number as the first sampled token)
                                                      and /logprob for scoring (see below)
 cudalm monitor   [--port 8091] [--bind ip] [--token-file f]  read-only HTTP view of training runs: dashboard at /, JSON under /api/ (no GPU use)
+cudalm remote    [--port 8092] [--bind ip] [--key-file f] | --new-key   the TUI over the network (client: tools\cudalmrc.c)
 cudalm data      <fetch|tokenizer|encode|mix|info|canon> ...
 cudalm help                                        all commands + every environment variable
 ```
+
+### Remote TUI (`cudalm remote` + `tools\cudalmrc`)
+
+Drive the TUI of the training machine from another computer's terminal. On the server (Windows 10 1809+, uses ConPTY):
+
+```
+cudalm remote --new-key        # writes <cudalm folder>\remote.key (prints only its fingerprint)
+cudalm remote                  # listens on 0.0.0.0:8092
+```
+
+Copy `remote.key` to the client as `~/.cudalm/remote.key` (`%USERPROFILE%\.cudalm\remote.key` on Windows), build the
+client (`gcc -O2 -o cudalmrc tools/cudalmrc.c`, plus `-lws2_32` on Windows; it builds on Linux and macOS too) and attach:
+
+```
+cudalmrc 192.168.0.10                 # session "main": started if new, else reattached and repainted
+cudalmrc -s exp2 192.168.0.10         # another named session (its own TUI)
+cudalmrc -l 192.168.0.10              # list sessions          cudalmrc --kill -s exp2 192.168.0.10   end one
+cudalmrc -e "\e[B\r" -t 5 --plain -s main 192.168.0.10   # scripted: send keys, print the screen text
+```
+
+`Ctrl+]` detaches; the session (and any training started from it) keeps running, and a later attach from any client takes
+it over. Stopping the server closes every session's console, which ends what runs in it, as closing a console window
+would. Clients authenticate with HMAC-SHA256 over a random challenge (the key never crosses the network), but the
+traffic is not encrypted: use it on a trusted LAN or through an SSH tunnel (`--bind 127.0.0.1` on the server). The
+Windows firewall may ask to allow the new exe on first start.
 
 ### Scoring over HTTP (`serve` /logprob)
 
@@ -404,6 +430,8 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
 | `tui.cuh` | Console menu (Windows) |
 | `net.cuh` | Sockets, threads and JSON helpers for `serve` and `monitor` (Windows and Linux) |
 | `monitor.cuh` | `cudalm monitor`: read-only HTTP view of training runs (status files, logs, benches, NVML) |
+| `remote.cuh`, `remote.h` | `cudalm remote`: TUI sessions in pseudo consoles served over TCP; `remote.h` = wire format + HMAC-SHA256 shared with the client |
+| `tools\cudalmrc.c` | Remote TUI client (Windows, Linux, macOS) |
 | `monitor.html` | The monitor's dashboard page; `python embedhtml.py` regenerates `monitor_html.h` from it |
 | `data.cuh` | `cudalm data`: BPE trainer, encoder, mixer, canon map (CPU, Windows) |
 | `uniclass.h` | Unicode tables for the GPT-2 pre-tokenizer regex |

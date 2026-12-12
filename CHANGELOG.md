@@ -2,6 +2,11 @@
 
 ## Unreleased - 2026-12-04
 
+- **`cudalm remote` + `tools/cudalmrc`: the TUI from another computer.** The server (Windows, ConPTY) runs each named
+  session's TUI in a pseudo console that outlives its clients: detach with Ctrl+], reattach later and the screen is
+  repainted; a new client takes over an attached session. HMAC-SHA256 challenge-response on a shared key file
+  (`cudalm remote --new-key`); `-l` lists sessions, `--kill` ends one, `-e`/`-t` scripts keys for tests. The client
+  builds on Windows, Linux and macOS with gcc.
 - `cudalm hfpub` and a **Publish to HF** menu form run `export/hfpub.py` (stage / preview / push, optional
   transformers export, extra tasks, prune, private); push asks for confirmation. The LM eval form offers `core`, `ext`
   and the six new tasks.
