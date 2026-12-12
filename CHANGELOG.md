@@ -2,6 +2,9 @@
 
 ## Unreleased - 2026-12-04
 
+- `cudalm hfpub` and a **Publish to HF** menu form run `export/hfpub.py` (stage / preview / push, optional
+  transformers export, extra tasks, prune, private); push asks for confirmation. The LM eval form offers `core`, `ext`
+  and the six new tasks.
 - **`export/hfpub.py`: stage and upload a model to the Hugging Face Hub with a generated model card.** Benchmarks,
   specs, file list, training table, examples and usage are filled from `lmeval`, `info`, `run` and the checkpoint;
   hand-written parts come from a recipe JSON (`export/hfpub/recipes/`). Optional transformers export (`--hf`,

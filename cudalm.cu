@@ -10682,6 +10682,33 @@ static int cmd_gguf(int argc,char**argv){
     return run_cmd(cl);
 }
 
+/* hfpub: runs export/hfpub.py with this exe - stage a checkpoint + generated model card for the Hugging Face Hub,
+ * show the push plan against the live repo (preview), or upload it (push; needs `hf auth login`) */
+static int cmd_hfpub(int argc,char**argv){
+    if(argc<5){ fprintf(stderr,
+        "usage: cudalm hfpub <name|model.bin> <user/repo> <recipe.json> [none|fp32|bf16|q8] [stage|preview|push] [hfpub.py options]\n"
+        "  stage (default): copy the checkpoint + fill export/hfpub/card.md into hfpub/<name>/ for review\n"
+        "  preview: also compare it with the live repo (new / changed / unchanged / renamed / deleted, README diff)\n"
+        "  push: upload it as one commit. fp32|bf16|q8 adds a transformers export at the repo root.\n"
+        "  options: --name N --ext --no-opt --prune --private --check <cpu exe> --rebench --rerun (see export/hfpub.py -h)\n"
+        "  Needs python + huggingface_hub (CUDALM_PYTHON overrides the interpreter).\n"); return 1; }
+    char mp[1024],self[1024],cl[8192]; int i=5;
+    model_resolve(argv[2],mp,sizeof mp);
+#ifdef _WIN32
+    GetModuleFileNameA(0,self,sizeof self);
+#else
+    ssize_t w=readlink("/proc/self/exe",self,sizeof self-1); self[w>0?w:0]=0;
+#endif
+    int n=snprintf(cl,sizeof cl,"%s -u \"%s" PSEP "export" PSEP "hfpub.py\" \"%s\" \"%s\" --recipe \"%s\" --exe \"%s\"",
+                   py_cmd(),exe_dir(),mp,argv[3],argv[4],self);
+    for(int k=0;k<2&&i<argc&&strncmp(argv[i],"--",2);k++,i++){ const char*a=argv[i];
+        if(!strcmp(a,"fp32")||!strcmp(a,"bf16")||!strcmp(a,"q8")) n+=snprintf(cl+n,sizeof cl-n," --hf %s",a);
+        else if(!strcmp(a,"preview")||!strcmp(a,"push")) n+=snprintf(cl+n,sizeof cl-n," --%s",a);
+        else if(strcmp(a,"none")&&strcmp(a,"stage")){ fprintf(stderr,"hfpub: unknown '%s' (none|fp32|bf16|q8, stage|preview|push)\n",a); return 1; } }
+    for(;i<argc;i++) n+=snprintf(cl+n,sizeof cl-n," \"%s\"",argv[i]);
+    return run_cmd(cl);
+}
+
 /* ===================== selftest ========================================= */
 /* Validates the row-major/column-major cuBLAS mapping and the hand-written
  * kernels against naive CPU references. This is the piece most likely to be
@@ -11730,6 +11757,8 @@ int main(int argc,char**argv){
         "  cudalm tokcheck <name> <tokens.u16> [maxdocs] [old]\n"
         "  cudalm logits   <name> <ids.txt> <out.f32>  (full-vocab logits per line of token ids; CPU build = fp32 reference)\n"
         "  cudalm hf       <name> <dir> [fp32|bf16]    (transformers export: model.safetensors + config.json, export/hf)\n"
+        "  cudalm hfpub    <name> <user/repo> <recipe.json> [none|fp32|bf16|q8] [stage|preview|push] [--ext --prune ...]\n"
+        "                  (Hugging Face Hub: checkpoint + generated model card, push plan, upload; export/hfpub.py)\n"
         "  cudalm info     <name>   (config + total / ngram-engram / active params)\n"
         "  cudalm selftest\n"
         "  cudalm data     <fetch|tokenizer|encode|mix|info|canon> ...  (tokenizer + corpus tools)\n"
@@ -11754,6 +11783,7 @@ int main(int argc,char**argv){
     if(!strcmp(argv[1],"grow"))     { return cmd_grow(argc,argv); }
     if(!strcmp(argv[1],"quantize")) { return cmd_quantize(argc,argv); }
     if(!strcmp(argv[1],"gguf"))     { return cmd_gguf(argc,argv); }
+    if(!strcmp(argv[1],"hfpub"))    { return cmd_hfpub(argc,argv); }
     if(!strcmp(argv[1],"selftest")) { cmd_selftest();       return 0; }
     if(!strcmp(argv[1],"qlmcheck")) { return cmd_qlmcheck(argc,argv); }
     if(!strcmp(argv[1],"info"))     { return cmd_info(argc,argv); }

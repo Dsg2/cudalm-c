@@ -144,6 +144,7 @@ cudalm lens-tune <name> <data_dir> [steps=500] [tokens/step=8192] [T=1024]
 cudalm quantize  <in> <out.bin> [q8|q4|q4n|fp16]
 cudalm gguf      <name|model.bin> [q4n|q4|q8|fp16|f32] [tinylm|llama] [out.gguf]
 cudalm hf        <name|model.bin> <dir> [fp32|bf16]   Hugging Face transformers folder (see below)
+cudalm hfpub     <name> <user/repo> <recipe.json> [none|fp32|bf16|q8] [stage|preview|push]   Hugging Face Hub upload (see below)
 cudalm logits    <name|model.bin> <ids.txt> <out.f32> full-vocab logits per line of token ids (CPU build = fp32 reference)
 cudalm info      <name>
 cudalm serve     <name> [port=8090]                  HTTP /completion for agentenv (continuous batching, CUDALM_SERVE_SLOTS;
@@ -388,6 +389,8 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   same (skipped by the upload), RENAMED (its data is already on the Hub under another name, so nothing is transferred),
   or remote-only (kept, or DELETE with `--prune`); it prints the upload size and writes the README diff to
   `hfpub\_work\<name>\README.diff`. `--push` prints the same plan, then uploads it as one commit.
+- `cudalm hfpub <name> <user/repo> <recipe.json> [none|fp32|bf16|q8] [stage|preview|push] [--ext --prune ...]` runs it
+  with the same exe, and the menu has it as **Publish to HF** (next to Export GGUF; push asks y/N first).
 - Without `--push` it stops after staging so you can read `hfpub\<name>\README.md`. `--push` needs `hf auth login`,
   creates the repo if needed (`--private`), uploads the folder, and adds the model's row to `scores.json`.
 

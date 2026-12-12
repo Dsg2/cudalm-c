@@ -78,9 +78,9 @@ static const TCmd T_CMDS[]={
  {"chatbench","Chatbench","fixed chat prompts, N samples each (the saved log is the input for judgerun.bat)",
   {{"model","",F_MODEL},{"bench file","chatbench.txt",F_FILE},{"gen tokens","128",F_TEXT},{"temp","0.7",F_TEXT},
    {"top-p","0.9",F_TEXT},{"rep pen","1.15",F_TEXT},{"samples","4",F_TEXT},{"ctx T","256",F_TEXT}}},
- {"lmeval","LM eval","zero-shot HellaSwag / ARC-Easy / PIQA / LAMBADA on the full sets",
+ {"lmeval","LM eval","zero-shot benchmarks (HellaSwag, ARC, PIQA, LAMBADA, ArithMark + SciQ, OBQA, CSQA, SIQA, SWAG, BLiMP)",
   {{"model","",F_MODEL},
-   {"tasks","all",F_CHOICE,"all|hellaswag|arc_easy|arc_challenge|piqa|lambada|arithmark",0,0,"all = the six tasks; Enter -> type a value for a comma list (e.g. arc_easy,piqa)\n"
+   {"tasks","all",F_CHOICE,"all|core|ext|hellaswag|arc_easy|arc_challenge|piqa|lambada|arithmark|sciq|openbookqa|commonsense_qa|siqa|swag|blimp",0,0,"all = all 12 tasks, core = the six index tasks, ext = the six extra ones; Enter -> type a value for a comma list (e.g. arc_easy,piqa)\n"
     "or a .tsv path. Task files live in bench\\ (CUDALM_BENCH_DIR); missing ones are downloaded once (python + pyarrow)."},
    {"items","0",F_TEXT,0,0,0,"0 = every item; N = only the first N of each task (quick check)."},
    {"max ctx","1024",F_TEXT,0,0,0,"Longest sequence scored (capped at the model's context); longer LAMBADA passages are cut from the left."}},
@@ -161,6 +161,25 @@ static const TCmd T_CMDS[]={
    {"out .gguf","",F_TEXT,0,0,0,"Blank = next to the model: <model>-<TYPE>.gguf (llama target: <model>-llama-<TYPE>.gguf)."},
    {"ctx","",F_OPT,"--ctx",0,0,"llama target: context to advertise (default = the training window)."},
    {"ng f32","0",F_FLAG,"--ng-f32",0,"0|1","1 = keep an fp32 engram table fp32 in the GGUF (default 0: exported as q4)."}}},
+ {"hfpub","Publish to HF","checkpoint + generated model card -> Hugging Face Hub (runs export" PSEP "hfpub.py: python + huggingface_hub)",
+  {{"model","",F_MODEL},
+   {"repo","",F_TEXT,0,0,0,"Hub repo as user/name, e.g. Dsg2/LS3-Micro-Dense-Base. The repo name is also the card + file name\n"
+    "unless 'card name' is set."},
+   {"recipe","",F_PATH,0,0,".json","Recipe JSON with the hand-written card parts (title, intro, images, datasets, earlier stages, example prompts).\n"
+    "A bare name is looked up in export" PSEP "hfpub" PSEP "recipes; a recipe may \"include\" a shared one."},
+   {"transformers","none",F_CHOICE,"none|fp32|bf16|q8",0,0,"Also put a transformers export at the repo root (cudalm hf; q8 = int8 weights via hf_q8.py),\n"
+    "so from_pretrained(repo, trust_remote_code=True) loads it."},
+   {"action","stage",F_CHOICE,"stage|preview|push",0,0,"stage = write hfpub" PSEP "<name>" PSEP " (checkpoint links + README.md) to review, no network.\n"
+    "preview = also compare with the live repo: new / changed / unchanged / renamed / deleted files, upload size, README diff.\n"
+    "push = upload as one commit (asks first; needs a token: run `hf auth login` in a terminal once)."},
+   {"card name","",F_OPT,"--name",0,0,"File and card name when it differs from the repo name (e.g. a test repo)."},
+   {"extra tasks","1",F_FLAG,"--ext",0,"0|1","1 = bench all 12 lmeval tasks and add the SciQ..BLiMP table (0 = the six index tasks only)."},
+   {"prune","0",F_FLAG,"--prune",0,"0|1","1 = the push also deletes remote files that are not staged (preview lists them as DELETE)."},
+   {"private","0",F_FLAG,"--private",0,"0|1","1 = create the repo as private (an existing repo keeps its visibility)."},
+   {"weights only","0",F_FLAG,"--no-opt",0,"0|1","1 = upload .bin + .env only, without the optimizer state."},
+   {"check","",F_OPT,"--check",4,0,"Path to a CPU build (cudalm_cpu.exe): run hf_check.py on the transformers export first."},
+   {"rebench","0",F_FLAG,"--rebench",4,"0|1","1 = redo lmeval (results are cached in hfpub" PSEP "_work" PSEP "<name>)."},
+   {"rerun","0",F_FLAG,"--rerun",4,"0|1","1 = regenerate the example outputs (cached like the bench)."}}},
  /* ---- Diagnostics (grp 2) ---- */
  {"qlmcheck","QLM check","distinct values per weight group (proves a QLM model really holds 4-bit weights)",
   {{"model","",F_MODEL},{"group","128",F_TEXT}},0,2},
@@ -255,7 +274,7 @@ static const TCmd T_CMDS[]={
 /* positional fields the CLI requires (by form title): Run refuses while one is empty */
 static const struct { const char*title; int n; } T_REQ[]={
  {"Train",2},{"Generate",1},{"Serve",1},{"Chatbench",2},{"LM eval",1},{"Probe",2},{"Eval",2},{"New model",2},{"Model info",1},
- {"Bench",1},{"Grow",2},{"Quantize",2},{"Export GGUF",1},{"QLM check",1},{"Decode check",1},{"Tokenizer check",2},
+ {"Bench",1},{"Grow",2},{"Quantize",2},{"Export GGUF",1},{"Publish to HF",3},{"QLM check",1},{"Decode check",1},{"Tokenizer check",2},
  {"Download text",2},{"Convert files",2},{"Train tokenizer",2},{"Tokenizer from model",2},{"Build corpus",4},{"Mix corpora",6},{"Corpus info",1},
  {"Canon map",1},{"Loss weights",2}};
 static int t_req(const TCmd*c){ for(size_t i=0;i<sizeof T_REQ/sizeof T_REQ[0];i++) if(!strcmp(T_REQ[i].title,c->title)) return T_REQ[i].n; return 0; }
@@ -881,6 +900,7 @@ static void t_form(const TCmd*c){
             if(!ok){ snprintf(msg,sizeof msg,"%s",err); continue; }
             int np=t_panel(c,V,0); char outp[1200]; snprintf(outp,sizeof outp,"%s",t_outp);
             if(np&&!t_yes("%d problem%s shown above - run anyway? (y/N) ",np,np>1?"s":"")) continue;
+            if(!strcmp(c->cmd,"hfpub")&&!strcmp(V[4],"push")&&!t_yes("upload to https://huggingface.co/%s now? (y/N) ",V[1])) continue;
             char sp[1100]=""; if(!strcmp(c->cmd,"train")){ model_path(V[0],sp,sizeof sp-5); strcat(sp,".stop"); }
             char tag[200],lp[700]; snprintf(tag,sizeof tag,"%s%s%.80s",c->cmd,nf&&V[0][0]?"-":"",nf?V[0]:"");
             for(char*p=tag;*p;p++) if(*p==' ') *p='-';
