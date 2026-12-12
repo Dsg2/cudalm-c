@@ -370,7 +370,7 @@ out = m.generate(ids, max_new_tokens=64, stop_strings=["<|user|>"], tokenizer=to
 
 ```
 python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--hf fp32|bf16|q8] [--check cudalm_cpu.exe]
-                        [--ext] [--no-opt] [--rebench] [--rerun] [--push] [--private]
+                        [--ext] [--no-opt] [--rebench] [--rerun] [--preview] [--prune] [--push] [--private]
 ```
 
 - It copies (hard-links) `<model>.bin`, `.bin.env` and `.bin.opt*` into `hfpub\<name>\<name>\`, renamed to the card
@@ -384,6 +384,10 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   sample outputs from `cudalm run`, and usage. Hand-written in the recipe JSON (which may `"include"` a shared one):
   title, intro, images, dataset lists, earlier stages, example prompts.
 - lmeval results and examples are cached in `hfpub\_work\<name>\` (`--rebench`, `--rerun` redo them).
+- `--preview` (read-only, no login) compares the staging folder with the live repo by hash: each file is NEW, CHANGED,
+  same (skipped by the upload), RENAMED (its data is already on the Hub under another name, so nothing is transferred),
+  or remote-only (kept, or DELETE with `--prune`); it prints the upload size and writes the README diff to
+  `hfpub\_work\<name>\README.diff`. `--push` prints the same plan, then uploads it as one commit.
 - Without `--push` it stops after staging so you can read `hfpub\<name>\README.md`. `--push` needs `hf auth login`,
   creates the repo if needed (`--private`), uploads the folder, and adds the model's row to `scores.json`.
 

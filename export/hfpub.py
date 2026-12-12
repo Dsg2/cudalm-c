@@ -4,7 +4,7 @@
 # Without --push it only writes <cudalm>/hfpub/<repo name>/ (checkpoint links, README.md) for review.
 # Card = export/hfpub/card.md with {{key}} slots; recipe JSON holds the hand-written parts (title, intro, images,
 # datasets, stages, examples) and may "include" a shared recipe. Scores of earlier models: export/hfpub/scores.json.
-import argparse, glob, json, math, os, re, shutil, subprocess, sys
+import argparse, difflib, glob, hashlib, json, math, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); HP = os.path.join(HERE, "hfpub")
 CORE = ["hellaswag", "arc_easy", "arc_challenge", "piqa", "lambada", "arithmark"]
@@ -78,6 +78,51 @@ def examples(exe, model, rec, cache, again):
         blocks.append(f"Temp {e['temp']}\n```\n{txt}\n```")
     s = "\n\n".join(blocks); open(cache, "w", encoding="utf-8").write(s); return s
 
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
+
+def plan(repo, st, prune, work):
+    """compare the staged folder with the live repo: what a push would add, change, keep and (with --prune) delete"""
+    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub.hf_api import RepoFile
+    try: remote = {f.path: f for f in HfApi().list_repo_tree(repo, recursive=True) if isinstance(f, RepoFile)}
+    except Exception as e: print(f"[hfpub] {repo} not readable ({type(e).__name__}): push would create it"); remote = {}
+    local = {os.path.relpath(os.path.join(d, f), st).replace(os.sep, "/"): os.path.join(d, f) for d, _, fs in os.walk(st) for f in fs}
+    rows, up, gone, notes = [], 0, [], {}
+    lfs = {f.lfs.sha256: k for k, f in remote.items() if f.lfs}   # the Hub stores LFS blobs once: same data = no transfer
+    for k in sorted(set(local) | set(remote)):
+        p, rf = local.get(k), remote.get(k)
+        if p and not rf:
+            act = "NEW"
+            if os.path.getsize(p) > 1e6 and lfs.get(sha256(p)): act = "RENAMED"; notes[k] = f"  <- same data as {lfs[sha256(p)]}"
+        elif p:
+            sz = os.path.getsize(p)
+            if rf.lfs: act = "same" if sz == rf.size and sha256(p) == rf.lfs.sha256 else "CHANGED"
+            else:
+                d = open(p, "rb").read(); act = "same" if hashlib.sha1(b"blob %d\0" % len(d) + d).hexdigest() == rf.blob_id else "CHANGED"
+        elif k == ".gitattributes": act = "keep"
+        else: act = "DELETE" if prune else "keep (remote only)"
+        if act in ("NEW", "CHANGED"): up += os.path.getsize(p)
+        if act == "DELETE": gone.append(k)
+        rows.append((act, k, os.path.getsize(p) if p else rf.size))
+    w = max(len(k) for _, k, _ in rows)
+    print(f"\n[hfpub] push plan for https://huggingface.co/{repo}\n")
+    for act, k, sz in rows: print(f"  {act:<18} {k:<{w}}  {mb(sz):>9}{notes.get(k, '')}")
+    n = lambda t: sum(1 for x in rows if x[0] == t)
+    print(f"\n  {n('NEW')} new, {n('RENAMED')} renamed (no transfer), {n('CHANGED')} changed, {n('same')} unchanged (skipped), {len(gone)} deleted, "
+          f"{n('keep (remote only)')} left as is; upload {mb(up)} in one commit")
+    if "README.md" in remote and "README.md" in local:
+        old = open(hf_hub_download(repo, "README.md"), encoding="utf-8").read().splitlines()
+        new = open(local["README.md"], encoding="utf-8").read().splitlines()
+        diff = list(difflib.unified_diff(old, new, "live README.md", "staged README.md", lineterm=""))
+        open(os.path.join(work, "README.diff"), "w", encoding="utf-8").write("\n".join(diff) + "\n")
+        print(f"  README.md: +{sum(l.startswith('+') for l in diff[2:])} / -{sum(l.startswith('-') for l in diff[2:])} lines"
+              f" -> {os.path.join(work, 'README.diff')}")
+    return gone
+
 def main():
     ap = argparse.ArgumentParser(description="stage (and with --push upload) a cudalm model + model card to the HF Hub")
     ap.add_argument("model"); ap.add_argument("repo", help="user/name on the Hub")
@@ -90,6 +135,8 @@ def main():
     ap.add_argument("--rebench", action="store_true"); ap.add_argument("--rerun", action="store_true", help="redo examples")
     ap.add_argument("--push", action="store_true", help="upload the staged folder (needs `hf auth login`)")
     ap.add_argument("--private", action="store_true")
+    ap.add_argument("--preview", action="store_true", help="show the push plan against the live repo (read-only, no login)")
+    ap.add_argument("--prune", action="store_true", help="on push, delete remote files that are not staged (shown by --preview)")
     a = ap.parse_args()
 
     rec = load_recipe(a.recipe if os.path.exists(a.recipe) else os.path.join(HP, "recipes", a.recipe))
@@ -213,11 +260,12 @@ def main():
           + (f"; unfilled: {sorted(set(left))}" if left else ""))
     print(f"[hfpub] index {s['ii']:.2f}  density {s['density']:.3f}  params {total:,} / active {active:,}")
 
+    if a.preview or a.push: gone = plan(a.repo, st, a.prune, work)
     if not a.push:
-        print("[hfpub] dry run: review README.md, then rerun with --push"); return
+        print("[hfpub] dry run: review README.md" + ("" if a.preview else ", --preview for the push plan") + ", then rerun with --push"); return
     from huggingface_hub import HfApi
     api = HfApi(); api.create_repo(a.repo, private=a.private, exist_ok=True)
-    c = api.upload_folder(folder_path=st, repo_id=a.repo, commit_message=f"Upload {name} (hfpub)")
+    c = api.upload_folder(folder_path=st, repo_id=a.repo, commit_message=f"Upload {name} (hfpub)", delete_patterns=gone or None)
     scores.update(json.load(open(os.path.join(work, "score.json"))))
     json.dump(scores, open(os.path.join(HP, "scores.json"), "w", encoding="utf-8"), indent=1)
     print(f"[hfpub] pushed {c.commit_url if hasattr(c, 'commit_url') else c}; scores.json now has {name}")

@@ -5,7 +5,8 @@
 - **`export/hfpub.py`: stage and upload a model to the Hugging Face Hub with a generated model card.** Benchmarks,
   specs, file list, training table, examples and usage are filled from `lmeval`, `info`, `run` and the checkpoint;
   hand-written parts come from a recipe JSON (`export/hfpub/recipes/`). Optional transformers export (`--hf`,
-  `--check`). Dry run by default; `--push` uploads.
+  `--check`). Dry run by default; `--preview` shows the push plan against the live repo (new / changed / unchanged /
+  renamed / deleted, upload size, README diff); `--push` uploads, `--prune` also deletes remote files that are not staged.
 - **lmeval: six more small-model tasks (`ext`).** SciQ (test, with support passage), OpenBookQA (test), CommonsenseQA
   (validation, cloze form), SIQA (dev), SWAG (validation) and BLiMP (all 67 paradigms, 67,000 pairs; empty context,
   good vs bad sentence, report `acc`). Prompts follow lm-eval-harness. `lmeval_prep.py` fetches and converts them on
