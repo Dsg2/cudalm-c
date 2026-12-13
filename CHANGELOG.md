@@ -2,6 +2,10 @@
 
 ## Unreleased - 2026-12-04
 
+- **`grow` / `quantize` output names work like input names.** A bare name (no folder, no `.bin`) is saved as
+  `models\<name>.bin` with its sidecars; before, it was written as an extension-less file in the working folder
+  (`.env` / `.opt.*` sidecars instead of `.bin.env` / `.bin.opt.*`), where nothing found it. A path or a name
+  ending in `.bin` is still used as typed. The TUI field is now "out model".
 - **TUI Grow form: parameter preview.** Picking a model and a layer / FFN size shows backbone, total and active
   params before -> after, the inserted layers, or why the grow would be refused, measured the same way as Model info
   (`cudalm grow` prints the same report).

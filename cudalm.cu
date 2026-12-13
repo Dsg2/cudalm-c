@@ -509,6 +509,11 @@ static const char* exe_dir(void){ static char d[1024]; static int done=0; if(don
     memcpy(d,p,L); d[L]=0; done=1; return d; }
 static void model_path(const char*name,char*buf,size_t n){ char md[700]; snprintf(md,sizeof(md),"%.690s" PSEP "models",exe_dir()); lm_mkdir(md);
     snprintf(buf,n,"%.700s" PSEP "%.200s.bin",md,name); }
+/* output model of grow / quantize: a bare name (no folder, no .bin) goes to models\<name>.bin like an input name */
+static const char*out_path(const char*o,char*buf,size_t n){
+    size_t l=strlen(o);
+    if(strpbrk(o,"/\\:")||(l>=4&&!strcmp(o+l-4,".bin"))) snprintf(buf,n,"%s",o); else model_path(o,buf,n);
+    return buf; }
 /* Durable, atomic save: write a .tmp, force it to physical disk, then rename
  * over the target. Two failures this protects against, both of which actually
  * happened: (1) fclose only flushes the CRT buffer to the OS -- an unclean
@@ -10524,14 +10529,14 @@ static void grow_report(const char*inpath,const Cfg*c0,const Cfg*c1,const int*sr
         printf("  (CUDALM_LR_BOOST_LAYERS + CUDALM_LR_BOOST speed them up)\n"); } }
 static int cmd_grow(int argc,char**argv){
     if(argc<4){ fprintf(stderr,
-        "usage: cudalm grow <in|name> <out.bin> [--layers N] [--ffn F] [--noise x]\n"
+        "usage: cudalm grow <in|name> <out|name> [--layers N] [--ffn F] [--noise x]   (name = models\\<name>.bin)\n"
         "  --layers N   grow to N layers (new layers are zero-init identities)\n"
         "  --ffn F      widen each expert FFN to F (duplicate + rescale)\n"
         "  --noise x    relative symmetry-breaking noise on duplicated FFN units\n"
         "               (default 0.01; 0 = exact function preservation)\n"
         "  Verify with: cudalm eval <in> <data> 20 1  and the same on <out>.\n"
         "  Layers-only growth MUST give an identical val loss.\n"); return 1; }
-    const char*in=argv[2],*out=argv[3];
+    char outp[1100]; const char*in=argv[2],*out=out_path(argv[3],outp,sizeof outp);
     int newL=0,newF=0; float noise=0.01f;
     for(int i=4;i<argc;i++){
         if(!strcmp(argv[i],"--layers")&&i+1<argc) newL=atoi(argv[++i]);
@@ -10626,7 +10631,7 @@ static int cmd_grow(int argc,char**argv){
 /* ===================== quantize ========================================= */
 static int cmd_quantize(int argc,char**argv){
     if(argc<4){ fprintf(stderr,
-        "usage: cudalm quantize <in.bin|name> <out.bin> [q8|q4|q4n|fp16]\n"
+        "usage: cudalm quantize <in.bin|name> <out.bin|name> [q8|q4|q4n|fp16]   (name = models\\<name>.bin)\n"
         "  q4n = exact export of a QLM 4-bit model (fp32 scale per 128, lossless; non-grid groups kept fp32).\n"
         "  Shrinks a checkpoint ON DISK (q8 ~3.8x, fp16 ~2x). Loading dequantizes\n"
         "  back to fp32, so run-time speed is unchanged and quality is whatever\n"
@@ -10634,7 +10639,7 @@ static int cmd_quantize(int argc,char**argv){
         "  quantized file still runs standalone.\n"
         "  Windowed (TLM5) models are written as TLQ2; full-attention ones as TLQ1,\n"
         "  which the CPU tinylm build can also read.\n"); return 1; }
-    const char*in=argv[2],*out=argv[3];
+    char outp[1100]; const char*in=argv[2],*out=out_path(argv[3],outp,sizeof outp);
     const char*qa=argc>4?argv[4]:"q8";
     int qtype = !strcmp(qa,"fp16") ? 0 : !strcmp(qa,"q4") ? 2 : !strcmp(qa,"q4n") ? 3 : 1;
     const int group = qtype==3 ? 128 : qtype==2 ? 32 : 64;
@@ -11792,8 +11797,8 @@ int main(int argc,char**argv){
         "  cudalm avg      <out> <in1> <in2> [...]   (checkpoint average / soup; eval + export)\n"
         "  cudalm ngfold   <out> <in> <rows> <data_dir> [tokens]   (fold the n-gram table to rows = R/f, usage-weighted)\n"
         "  cudalm kdcache  <teacher> <data_dir> <out.kd> [K=8] [B=8]   (teacher top-K for CUDALM_KD)\n"
-        "  cudalm grow    <in> <out.bin> [--layers N] [--ffn F] [--noise x]\n"
-        "  cudalm quantize <in> <out.bin> [q8|q4|q4n|fp16]\n"
+        "  cudalm grow    <in> <out> [--layers N] [--ffn F] [--noise x]\n"
+        "  cudalm quantize <in> <out> [q8|q4|q4n|fp16]\n"
         "  cudalm gguf     <name> [q4n|q4|q8|fp16|f32] [tinylm|llama] [out.gguf]\n"
         "  cudalm qlmcheck <name> [group]\n"
         "  cudalm decheck  <name> [n=200] [k=40]   (decoder vs full forward)\n"

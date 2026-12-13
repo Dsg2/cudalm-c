@@ -147,10 +147,12 @@ static const TCmd T_CMDS[]={
   {{"preset","s8w",F_CHOICE,T_PRESETS},{"iters","20",F_TEXT},{"batch","",F_TEXT},{"experts","",F_TEXT},
    {"ctx","",F_TEXT},{"window","",F_TEXT}}},
  {"grow","Grow","add layers / widen FFN of a checkpoint",
-  {{"in model","",F_MODEL},{"out .bin","",F_TEXT},{"layers","",F_OPT,"--layers"},{"ffn","",F_OPT,"--ffn"},
+  {{"in model","",F_MODEL},{"out model","",F_TEXT,0,0,0,"Name of the new model: saved as models" PSEP "<name>.bin with its sidecars (.bin.env, .bin.opt.*).\n"
+    "A folder path or a name ending in .bin is used as typed (relative to the cudalm folder)."},{"layers","",F_OPT,"--layers"},{"ffn","",F_OPT,"--ffn"},
    {"noise","",F_OPT,"--noise"}}},
  {"quantize","Quantize","shrink a checkpoint on disk",
-  {{"in model","",F_MODEL},{"out .bin","",F_TEXT},{"mode","q4n",F_CHOICE,"q8|q4|q4n|fp16"}}},
+  {{"in model","",F_MODEL},{"out model","",F_TEXT,0,0,0,"Name of the new model: saved as models" PSEP "<name>.bin with its sidecars (.bin.env, .bin.opt.*).\n"
+    "A folder path or a name ending in .bin is used as typed (relative to the cudalm folder)."},{"mode","q4n",F_CHOICE,"q8|q4|q4n|fp16"}}},
  {"gguf","Export GGUF","model -> .gguf (runs export" PSEP "bin2gguf.py: python + numpy)",
   {{"model","",F_MODEL},
    {"type","q4n",F_CHOICE,"q4n|q4|q8|fp16|f32",0,0,"Same modes as Quantize, applied to an fp32 model first.\n"
