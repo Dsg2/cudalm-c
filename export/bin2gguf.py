@@ -20,7 +20,7 @@ architectures can host that:
   llama (--arch llama, APPROXIMATE for MoE; the default and exact for dense models)
       build_moe_ffn(..., norm_w=true, ...) divides the selected weights by their
       own sum; with one expert used that forces gate == 1.0 and drops the router
-      probability entirely. On LS-63M that costs 2.9x perplexity (10.24 -> 29.66
+      probability entirely. On a 63M test model that costs 2.9x perplexity (10.24 -> 29.66
       on verify_gguf.py's corpus). Kept as a debugging baseline -- do not ship it.
 
 Sliding-window attention has no equivalent in either arch, so llama.cpp always
@@ -170,7 +170,7 @@ class GGUFWriter:
         if len(dims) == 1 or name.endswith("ffn_gate_inp.weight"):
             ggml_type = GGML_TYPE_F32
         elif ggml_type == GGML_TYPE_Q8_0 and dims[0] % QK8_0:
-            # ggml blocks run along ne[0]; LS-220M has n_ff_exp=707, so its
+            # ggml blocks run along ne[0]; with an expert width like n_ff_exp=707 the
             # ffn_down_* rows are not a whole number of blocks.
             ggml_type = GGML_TYPE_F16
         self.tensors.append((name, dims, ggml_type, producer))
@@ -477,7 +477,7 @@ def convert(cfg, pr, tk, out_path, out_type, arch, ctx):
     ggml = {"f32": GGML_TYPE_F32, "f16": GGML_TYPE_F16,
             "q8_0": GGML_TYPE_Q8_0}[out_type]
     # ggml quantization blocks run along ne[0], which for ffn_down_* is n_ff_exp.
-    # LS-220M has n_ff_exp=707, so without this its largest tensors would fall
+    # With n_ff_exp=707 (not a multiple of 32), without this its largest tensors would fall
     # back to f16 and the file would be ~40% bigger than the checkpoint.
     FP = F
     if ggml == GGML_TYPE_Q8_0 and F % QK8_0:

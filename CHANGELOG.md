@@ -2,6 +2,18 @@
 
 ## Unreleased - 2026-12-04
 
+- **`grow` fixes.** Per-layer settings in the model config move with their layers: `CUDALM_TOPK_L`,
+  `CUDALM_MOE_AUX_LM` and `CUDALM_MOE_BIAS_LM` give each inserted layer its source layer's value, and
+  `CUDALM_LR_BOOST_LAYERS` indices are renumbered like `NGRAM_LAYERS`. Before this, a model with per-layer top-k was
+  no longer function-preserving after grow. MTP heads are copied (they were zeroed). Grow now refuses looped
+  (`CUDALM_LOOP`) and deep-block models, models with Canon / shared-expert side params (`.opt.x1`, previously
+  dropped with a note), and windowed models where the insertion would move a full-attention layer. The size report
+  uses `info`'s accounting (top-k and per-layer top-k, attention gates, n-gram/engram memory) and lists the inserted
+  layers.
+- `hfpub`: recipes and `scores.json` are local and git-ignored; `export/hfpub/recipes/example.json` is the template,
+  and a missing `scores.json` is no longer an error. `runs\refenv.bat` is the reference-recipe environment (renamed).
+- **`CUDALM_LR_BOOST` now applies to Muon updates.** It was only applied in AdamW, so with Muon (the default) it
+  boosted just the norm gains, not the layer matrices.
 - **`cudalm remote` + `tools/cudalmrc`: the TUI from another computer.** The server (Windows, ConPTY) runs each named
   session's TUI in a pseudo console that outlives its clients: detach with Ctrl+], reattach later and the screen is
   repainted; a new client takes over an attached session. HMAC-SHA256 challenge-response on a shared key file
@@ -31,8 +43,8 @@
 
 ## v0.1.0 - 2026-11-25
 
-- **Faster MoE training without the stash.** On LS4 (top-3, head dim 32) training went from 33.0k to 45.6k tok/s on a
-  5060 Ti, and looped LS4 with gradient accumulation from 14.8k to 21.6k, with losses unchanged:
+- **Faster MoE training without the stash.** On a 200M MoE (top-3, head dim 32) training went from 33.0k to 45.6k tok/s on a
+  5060 Ti, and its looped variant with gradient accumulation from 14.8k to 21.6k, with losses unchanged:
   - top-K passes merge into one grouped pass for any K, stash on or off (`CUDALM_MOE_MERGE`);
   - the expert W13 GEMM has SwiGLU in its epilogue (`CUDALM_SWF`);
   - without the stash, a fused expert backward replaces the forward recompute (`CUDALM_SWB`);
@@ -63,7 +75,7 @@
   KV cache (also across the sliding window), the chat template and bf16 agreement. `hf_tokcheck.py` checks tokenizer
   ids, `hf_diag.py` explains MoE routing ties. lm-evaluation-harness runs on the export: `export\lmeval\` has an
   ArithMark 3.0 task, an EOT-prefix tokenizer that makes lm-eval score as `cudalm lmeval` does, and `compare.py` (per-item
-  agreement ≥ 99.9% on LS4-200M-A50M-B).
+  agreement ≥ 99.9% on a 200M MoE checkpoint).
 - **Checkpoints by wall clock.** `train` saves every `CUDALM_SAVE_MIN` minutes (default 30) plus at every keep
   snapshot and bench step, instead of every ~200 steps; a 200M-parameter model wrote ~1.6 GB every 3 minutes.
   `CUDALM_SAVE_EVERY=N` keeps the step cadence. Both are per-run settings, no longer stored in `<model>.bin.env`
@@ -205,24 +217,20 @@
 
 ## 2026-10-27
 
-- prep/d1build.py: json.dump call
-- Add default=int to prevent serialization errors on non-int values
+- Corpus builder: json.dump with default=int, so numpy ints in metadata no longer fail
 
 ## 2026-10-26
 
 - Update k_kd_adj to accept rn parameter and compute renormalised mass
-- Add HWR5/HWR9 entries to prep/docsel.py for KD arms
 
 ## 2026-10-26
 
 - Add CUDALM_KD env flag and kdcache.py script
 - Update cudalm.cu with kd_adj, k_topk_row, vres, kd, kdcache functions
-- Update prep scripts: d1build, docsel, hwbuild
 
 ## 2026-10-26
 
 - Add CUDALM_EVAL_SPANS flag to cudalm.cu for per-document scoring
-- Add prep/docsel.py for document-level corpus selection
 
 ## 2026-10-25
 

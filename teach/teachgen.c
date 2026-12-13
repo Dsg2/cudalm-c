@@ -278,7 +278,7 @@ static DWORD WINAPI worker(void *arg){
     }
 }
 /* ---- mode "chat": assistant-style conversations (1-3 user turns) for a small chat SFT ---- */
-static const char *SYS2="You are LS-Tiny, a friendly and helpful AI assistant made by an independent developer. "
+static const char *SYS2="You are a friendly and helpful AI assistant made by an independent developer. "
  "Answer accurately and directly. Keep replies short: one or two sentences for greetings, small talk and simple "
  "questions, and at most about 120 words otherwise. Write plain English text without headings, bold text, tables or "
  "emoji; use a short numbered or bulleted list only for steps or several items. Do not end every reply with an offer "

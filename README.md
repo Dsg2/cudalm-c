@@ -387,7 +387,7 @@ out = m.generate(ids, max_new_tokens=64, stop_strings=["<|user|>"], tokenizer=to
   lm-eval's `acc_norm` divides by the characters of the choice, while cudalm divides by its UTF-8 bytes. So
   `acc_norm` can differ by a few tenths, even when every log-likelihood matches. `export\lmeval\compare.py
   <items.tsv> <bench_dir> <out>...` re-scores lm-eval's logged samples by bytes. It then compares them item by item
-  with a `CUDALM_LMEVAL_ITEMS=<items.tsv> cudalm lmeval <model> all` dump. On LS4-200M-A50M-B with the EOT tokenizer,
+  with a `CUDALM_LMEVAL_ITEMS=<items.tsv> cudalm lmeval <model> all` dump. On a 200M-parameter MoE checkpoint with the EOT tokenizer,
   ≥ 99.9% of picks agree, the per-item margins correlate at 1.000, and the index is 14.10 byte-normalised (13.99 with
   lm-eval's `acc_norm`) vs cudalm's 14.08. Without EOT it is 13.69, and 91–98% of picks agree.
 
@@ -410,6 +410,7 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   `cudalm info`, the training table (a stage with `"run": "auto"` reads `<model>.bin.run` and the LR from `.env`),
   sample outputs from `cudalm run`, and usage. Hand-written in the recipe JSON (which may `"include"` a shared one):
   title, intro, images, dataset lists, earlier stages, example prompts.
+  Start from `export\hfpub\recipes\example.json`. Your recipes and `scores.json` stay local (git-ignored).
 - lmeval results and examples are cached in `hfpub\_work\<name>\` (`--rebench`, `--rerun` redo them).
 - `--preview` (read-only, no login) compares the staging folder with the live repo by hash: each file is NEW, CHANGED,
   same (skipped by the upload), RENAMED (its data is already on the Hub under another name, so nothing is transferred),
@@ -438,7 +439,7 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
 | `build.py` | Toolchain download and build (`--cpu` for the CPU build) |
 | `prep\fetch.py` | Hugging Face downloads and parquet/json → jsonl conversion (called by `cudalm data fetch`) |
 | `prep\legacy\` | Older Python corpus builders (numpy + `tokenizers`); kept for reference |
-| `runs\` | Reference recipe: `s8w2env.bat` (model env), `pretrain.bat`, `sft.bat` (chat SFT continuing a base model) |
+| `runs\` | Reference recipe: `refenv.bat` (model env), `pretrain.bat`, `sft.bat` (chat SFT continuing a base model) |
 | `bench\chatbench.txt`, `chatbench.bat`, `bench\chatbench_v2.txt` | Chat benchmark: 118 multiple-choice + 24 open-generation prompts (v2 expanded) |
 | `bench\judge.c`, `judgerun.bat` | Coherence judge: scores chatbench replies with any instruct GGUF via llama-server (`JUDGE_GGUF`, `LLAMA_SERVER`) |
 | `bench\lmeval_prep.py` | Converts HellaSwag (val), ARC-Easy and ARC-Challenge (test), PIQA (val), LAMBADA (OpenAI test) and ArithMark 3.0 (AxiomicLabs, 1000 arithmetic word problems) into the `cudalm lmeval` .tsv files (lm-eval-harness prompts); `cudalm lmeval` reads them from `CUDALM_BENCH_DIR` (default `<exe dir>\bench`) and runs it to download + convert them when a task file is missing |
@@ -461,8 +462,8 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   - If 20 steps in a row are non-finite, the trainer exits with code 3, and the script resumes from the last checkpoint.
 - **`runs\sft.bat base sft chat_corpus <base_iters> <sft_iters>`:** copies the base model, re-warms to LR 1e-4, and
   decays over the last 40% of the SFT steps. `<base_iters>` is the base run's final iteration.
-- **Default optimizer (since 20d): Muon + fp32 AdamW, QLM off.** An optimizer sweep on the LS-Micro shape (D=192,
-  262M tokens of v3pre, from scratch) gave val loss 3.873 for the old QLM recipe at LR 2e-4, 3.277 for fp32 AdamW at
+- **Default optimizer (since 20d): Muon + fp32 AdamW, QLM off.** An optimizer sweep on a small D=192 model
+  (262M tokens of v3pre, from scratch) gave val loss 3.873 for the old QLM recipe at LR 2e-4, 3.277 for fp32 AdamW at
   4.8e-3 and 3.235-3.239 (2 seeds) for Muon at 1.2e-3. The width-based default LR is therefore 6x the old QLM table
   with Muon and 24x with plain AdamW (`CUDALM_MUON=0`); widths other than 192 use the same factor untested. Muon
   turns itself off (AdamW) for QLM, per-layer-layout and looped models unless `CUDALM_MUON=1` is set explicitly.
@@ -483,13 +484,13 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   training); `CUDALM_LOOP_K=n` runs only the first n passes, e.g. to eval one checkpoint at several depths.
 - **Measuring SFT:** use `bench\chatbench.bat` (accuracy) and `bench\judgerun.bat` (coherence). Validation loss alone
   is a poor guide.
-- **Speed switches:** each of these is on by default and has an off switch for A/B runs. On a 5060 Ti, LS-Micro (top-1) went from
-  254k to 294k tok/s and s8w (top-2) from 108k to about 120k. LS4 (top-3, head dim 32, no stash) went from 33.0k to
+- **Speed switches:** each of these is on by default and has an off switch for A/B runs. On a 5060 Ti, a ~10M top-1 model went from
+  254k to 294k tok/s and s8w (top-2) from 108k to about 120k. A 200M MoE (top-3, head dim 32, no stash) went from 33.0k to
   45.6k tok/s.
   - `CUDALM_TOP1_OLD=1`: runs top-1 on its old fp32 path. By default top-1 runs as top-K with K=1, which uses bf16 fused experts.
   - `CUDALM_MOE_GPERM=0`: builds the expert permutation on the host. By default the GPU builds it with the same stable order.
   - `CUDALM_MOE_MERGE=0`: runs the top-K passes separately. By default they run as one grouped pass of K×N rows, for any
-    K and with or without `CUDALM_MOE_STASH` (about 0.5 GB more VRAM on LS4).
+    K and with or without `CUDALM_MOE_STASH` (about 0.5 GB more VRAM on that 200M MoE).
   - `CUDALM_SWF=0`: computes the expert W13 GEMM with cuBLAS and SwiGLU as a separate pass, instead of one fused kernel.
   - `CUDALM_SWB=0`: without the stash, recomputes the expert forward in the backward instead of the fused expert backward
     kernel (W13 and W2ᵀ products, SwiGLU backward and the gate gradient in one pass).

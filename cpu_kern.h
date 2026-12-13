@@ -749,10 +749,11 @@ __global__ void k_mu_gather(const float*G,float*Mo,float*X,size_t off,long long 
     for(long i=0;i<(long)tot;i++){ size_t b=(size_t)i/(size_t)mn, j=(size_t)i-b*(size_t)mn, src=off+b*(size_t)stride+j;
         float g=G[src], m=mom*Mo[src]+g; Mo[src]=m; X[i]=g+mom*m; }
 }
-__global__ void k_mu_apply(float*Pp,const float*X,size_t off,long long stride,int mn,size_t tot,float lr,float scale,float wd){
+__global__ void k_mu_apply(float*Pp,const float*X,size_t off,long long stride,int mn,size_t tot,float lr,float scale,float wd,const float*lmul,size_t l0,size_t per,int L){
     #pragma omp parallel for schedule(static) if(tot>=CPU_PMIN)
     for(long i=0;i<(long)tot;i++){ size_t b=(size_t)i/(size_t)mn, j=(size_t)i-b*(size_t)mn, dst=off+b*(size_t)stride+j;
-        float p=Pp[dst]; Pp[dst]=p-lr*(scale*X[i]+wd*p); }
+        float r=lr; if(lmul&&dst>=l0&&dst-l0<(size_t)L*per) r*=lmul[(dst-l0)/per];
+        float p=Pp[dst]; Pp[dst]=p-r*(scale*X[i]+wd*p); }
 }
 __global__ void k_fro_inv(const float*X,int mn,float*inv){
     int nb=(int)g_kgrid.x;

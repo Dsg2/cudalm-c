@@ -1,0 +1,21 @@
+{
+  "license": "apache-2.0",
+  "language": ["en"],
+  "pipeline_tag": "text-generation",
+  "family": "MyModel-50M",
+  "variant": "Base (pretrained cudalm checkpoint)",
+  "title": "MyModel-50M-Base",
+  "intro": "One paragraph: what the model is (shape, experts, vocabulary, memory table), what it was trained on and how much.",
+  "hf_datasets": ["HuggingFaceFW/fineweb-edu"],
+  "datasets": {
+    "Pretraining": ["HuggingFaceFW/fineweb-edu, sample-10BT (10B tokens), ODC-By-1.0"]
+  },
+  "compare": [],
+  "spec_notes": {"Ngram": "(Q4)"},
+  "stages": [
+    {"name": "Stage A (stable)", "run": "MyModel-50M", "lr": "1e-3 held, 1,000-step warmup", "time": "24 h"},
+    {"name": "Stage B (cooldown)", "run": "auto"}
+  ],
+  "example_tokens": 120,
+  "examples": [{"prompt": "The three primary colors are", "temp": 0.2}]
+}

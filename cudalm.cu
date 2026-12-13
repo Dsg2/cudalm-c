@@ -276,7 +276,7 @@ static int preset(const char*n, Cfg*c){
     else if(!strcmp(n,"s8w")){c->V=8192;c->D=384;c->L=8; c->H=6; c->KV=2;c->F=384; c->T=1024;}
     /* modular base: pair with CUDALM_LAYOUT; F = expert width */
     else if(!strcmp(n,"mod230")){c->V=16384;c->D=512;c->L=12;c->H=8;c->KV=2;c->F=256;c->T=1024;}
-    /* base for a hand-set shape (CUDALM_D/L/H/KV/F); defaults = the LS-Micro shape */
+    /* base for a hand-set shape (CUDALM_D/L/H/KV/F); defaults = a ~10M-param small-model shape */
     else if(!strcmp(n,"custom")){c->V=16384;c->D=160;c->L=11;c->H=5;c->KV=1;c->F=432;c->T=2048;}
     else return 0;
     cfg_derive(c); return 1;
@@ -573,7 +573,7 @@ static int save_rename(const char*tmp,const char*path){
 }
 /* device -> file through one reused 64 MB host buffer, so a save needs no full-size host copy.
  * 2026-11-04: a 40 GB explorer.exe leak exhausted commit, the per-save np-sized mallocs failed and
- * a cudaMemcpy into NULL killed LS3. The buffer is allocated at the first save and kept. */
+ * a cudaMemcpy into NULL killed a long run. The buffer is allocated at the first save and kept. */
 #define STAGE_BY ((size_t)64<<20)
 static char*stage_buf(void){
     static char*b=NULL; if(!b) b=(char*)malloc(STAGE_BY);
@@ -606,7 +606,7 @@ static void model_save_bundle(const char*path,const Cfg*c,const float*P,size_t n
     if(!save_commit(f,tmp,path)){ fprintf(stderr,"checkpoint save FAILED for %s (previous kept)\n",path); } }
 /* TOP2 = bf16 moments (half the size of TOPT). TOPT is still READ, converting
  * on the way in, so an optimizer state written before this change still
- * resumes -- LS-GROWN's .opt is 1.77 GB of fp32 and should not become dead. */
+ * resumes -- a 1.77 GB fp32 .opt of a large model should not become dead. */
 static void opt_save_dev(const char*path,int it,const bf16*Md,const bf16*Vd,size_t n){
     char tmp[1200]; FILE*f=save_open(path,tmp,sizeof(tmp));
     int ok=fwrite("TOP2",1,4,f)==4&&fwrite(&it,4,1,f)==1&&d2h_write(f,Md,n*2)&&d2h_write(f,Vd,n*2);
@@ -1136,7 +1136,7 @@ __global__ void k_attn_fwd_tiled(const float*Q,const float*K,const float*V,float
 #endif
 #define DSCALE_INV (1.0f/DSCALE)
 /* DSCALE is only the ceiling: before each layer's cast the scale is lowered (powers of 2) until
- * max|dA|*scale <= 1, so large attention grads (LS-Micro, norm gains ~0.003) cannot overflow fp16
+ * max|dA|*scale <= 1, so large attention grads (small models, norm gains ~0.003) cannot overflow fp16
  * into NaN dQ/dK. Normal models (max|dA| << 1e-3) keep exactly 1024. */
 __device__ float g_dsc[2]={DSCALE,DSCALE_INV}; __device__ unsigned g_dsc_amax;
 __global__ void k_dsc_amax(const float*x,size_t n){
@@ -2873,7 +2873,7 @@ __global__ void k_clipmul(float*gs,float gn){ gs[0]=gn>1.0f?1.0f/gn:1.0f; gs[1]=
  *
  * Why this exists: `grow` creates new layers as exact identities by zeroing wo
  * and w2, the two projections that write into the residual stream. Measured on
- * LS-GROWN after ~80k post-growth iterations, those projections in the four
+ * a grown model after ~80k post-growth iterations, those projections in the four
  * grown layers were still at 0.35x (wo) and 0.55x (w2) of the layers around
  * them, while their inputs (wq 0.84x, w1 0.98x) had caught up. The layers
  * un-froze but never caught up, so a 1.5x parameter count was worth roughly
@@ -6750,12 +6750,13 @@ __global__ void k_mu_gather(const float*G,float*Mo,float*X,size_t off,long long 
     float g=G[src], m=mom*Mo[src]+g; Mo[src]=m;
     X[i]=g+mom*m;
 }
-/* scatter the orthogonalised step back, with decoupled weight decay */
+/* scatter the orthogonalised step back, with decoupled weight decay; lmul = CUDALM_LR_BOOST per layer (as k_adamw) */
 __global__ void k_mu_apply(float*Pp,const float*X,size_t off,long long stride,
-                           int mn,size_t tot,float lr,float scale,float wd){
+                           int mn,size_t tot,float lr,float scale,float wd,const float*lmul,size_t l0,size_t per,int L){
     size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=tot)return;
     size_t b=i/(size_t)mn, j=i-b*(size_t)mn;
     size_t dst=off+b*(size_t)stride+j;
+    if(lmul&&dst>=l0){ size_t d=dst-l0; if(d<(size_t)L*per) lr*=lmul[d/per]; }
     float p=Pp[dst];
     Pp[dst]=p-lr*(scale*X[i]+wd*p);
 }
@@ -6848,7 +6849,7 @@ static void gpu_muon(float*P,float*G,float lr){
         static float dlm=-1; if(dlm<0){ const char*e=getenv("CUDALM_DEEP_LRMULT"); dlm=e?(float)atof(e):1.0f; }
         float lm=gC.dL&&t->off>=g_mu_l0b&&g_mu_l0b?dlm:1.0f;
         KL(k_mu_apply,nblk(tot,TPB),TPB)(P,gMuX,t->off,t->stride,mn,tot,
-                                          lr*g_muon_lrmul*lm,scale,wd);
+                                          lr*g_muon_lrmul*lm,scale,wd,g_lmul,g_lay0,g_layper,gC.L);
     }
     kchk("muon",-1);
 }
@@ -8495,13 +8496,13 @@ static int mask_apply(const MaskSpec*ms,const int*tok,int*tgt,int n,int eot){
 
 /* Peak LR for long runs. Short sweeps favour hotter peaks than long runs survive: D>=384 swept flat 5e-4..1e-3 at
  * 3k it, but s8w diverged at 1e-3/7e-4 (LRS settled at ~9e-5) and mod230 collapsed at 7e-4 (3.5e-4 stable);
- * LS-Micro (D192) at 3e-4 grew gn <1 -> 40 with NaNs late in its epoch. */
+ * a D192 model at 3e-4 grew gn <1 -> 40 with NaNs late in its epoch. */
 /* table = QLM rates. Without QLM the 2026-10-24 sweep (D=192, 262M tokens) put the optimum at 6x (Muon, 1.2e-3)
  * and 24x (fp32 AdamW, 4.8e-3); other widths are scaled by the same factor, untested. */
 static float default_lr_for(const Cfg*c){ float m=g_qlm_on?1.0f:g_muon?6.0f:24.0f;
     if(c->D<=64)return 4e-4f*m; if(c->D<=96)return 3e-4f*m; if(c->D<=192)return 2e-4f*m;
     if(c->D<=256)return 1.75e-4f*m; return 3e-4f*m; }
-/* A new stage on a trained model (CPT/SFT) re-warms out of a cooled-down minimum: LS-Micro-Base CPT at 1.5e-4
+/* A new stage on a trained model (CPT/SFT) re-warms out of a cooled-down minimum: a small base model's CPT at 1.5e-4
  * blew up (gn 30 -> 400+ in 5k it, loss rising), 7.5e-5 held. Default to a third of the from-scratch peak. */
 #define LR_STAGE_MUL (1.0f/3.0f)
 /* pick B so activations fit in the free VRAM (leaving room for P/G/M/V) */
@@ -10444,8 +10445,15 @@ static void grow_sidecars(const char*in,const char*out,const int*src,const int*i
     if((d=read_file(a,&n))){ FILE*f=fopen(b,"wb"); d=(uint8_t*)realloc(d,n+1); d[n]=0;
         for(char*l=(char*)d,*e;l&&*l;l=e){ e=strchr(l,'\n'); if(e) *e++=0; l[strcspn(l,"\r")]=0;
             if(!strncmp(l,"NGRAM_LAYER=",12)){ int v=atoi(l+12); fprintf(f,"NGRAM_LAYER=%d\n",v>=0&&v<Lold?map[v]:v); }
-            else if(!strncmp(l,"NGRAM_LAYERS=",13)){ fprintf(f,"NGRAM_LAYERS="); int k=0;
-                for(char*t=l+13;*t;){ int v=atoi(t); fprintf(f,"%s%d",k++?",":"",v>=0&&v<Lold?map[v]:v); t+=strcspn(t,","); if(*t) t++; }
+            else if(!strncmp(l,"NGRAM_LAYERS=",13)||!strncmp(l,"CUDALM_LR_BOOST_LAYERS=",23)){   /* layer indices: move */
+                int p=(int)strcspn(l,"=")+1, k=0; fprintf(f,"%.*s",p,l);
+                for(char*t=l+p;*t;){ int v=atoi(t); fprintf(f,"%s%d",k++?",":"",v>=0&&v<Lold?map[v]:v); t+=strcspn(t,","); if(*t) t++; }
+                fprintf(f,"\n"); }
+            else if(!strncmp(l,"CUDALM_TOPK_L=",14)||!strncmp(l,"CUDALM_MOE_AUX_LM=",18)||!strncmp(l,"CUDALM_MOE_BIAS_LM=",19)){
+                int p=(int)strcspn(l,"=")+1, n=0; char v[64][16];   /* one value per layer: new layer l takes src[l]'s */
+                for(char*t=l+p;*t&&n<64;n++){ int w=(int)strcspn(t,","); snprintf(v[n],16,"%.*s",w,t); t+=w; if(*t) t++; }
+                if(!n){ fprintf(f,"%s\n",l); continue; }
+                fprintf(f,"%.*s",p,l); for(int j=0;j<Lnew&&src[j]<n;j++) fprintf(f,"%s%s",j?",":"",v[src[j]]);   /* src is non-decreasing */
                 fprintf(f,"\n"); }
             else fprintf(f,"%s\n",l); }
         fclose(f); free(d); printf("[grow] config %s -> %s\n",a,b); }
@@ -10463,8 +10471,6 @@ static void grow_sidecars(const char*in,const char*out,const int*src,const int*i
         fclose(f); printf("[grow] side weights %s -> %s%s\n",a,b,o==n?"":"  (SIZE MISMATCH - check it)"); free(d); }
     snprintf(a,sizeof a,"%s.opt.fe",in); snprintf(b,sizeof b,"%s.opt.fe",out);
     if(lm_copyfile(a,b)) printf("[grow] factorized embedding %s -> %s\n",a,b);
-    snprintf(a,sizeof a,"%s.opt.x1",in);
-    if(lm_exists(a)) printf("[grow] note: %s (canon/shared side params) is not carried over\n",a);
 }
 static int cmd_grow(int argc,char**argv){
     if(argc<4){ fprintf(stderr,
@@ -10489,6 +10495,9 @@ static int cmd_grow(int argc,char**argv){
 
     Cfg c0; Tok*tk=NULL; float*P0=model_load_full(inpath,&c0,&tk);
     if(P0&&(c0.pool||c0.mod)){ fprintf(stderr,"grow: UniPool / per-layer-layout models not supported\n"); return 1; }
+    if(c0.lp||c0.dL){ fprintf(stderr,"grow: CUDALM_LOOP / CUDALM_DEEP models not supported\n"); return 1; }
+    { char x[1100]; snprintf(x,sizeof x,"%s.opt.x1",inpath);
+      if(lm_exists(x)){ fprintf(stderr,"grow: %s (Canon / shared-expert params) cannot be carried over yet\n",x); return 1; } }
     if(!tk){ fprintf(stderr,"%s has no bundled tokenizer\n",inpath); return 1; }
     Cfg c1=c0;
     if(newL) c1.L=newL;
@@ -10514,10 +10523,18 @@ static int cmd_grow(int argc,char**argv){
         for(int j=have;j<want && ni<Lnew;j++){ src[ni]=k; ident[ni]=1; ni++; }
     }
     while(ni<Lnew){ src[ni]=Lold-1; ident[ni]=1; ni++; }   /* rounding remainder */
+    /* sliding window: full_every picks full-attention layers by index, so a kept layer must keep its kind */
+    if(c0.win>0&&c0.full_every>0) for(int l=0;l<Lnew;l++)
+        if(!ident[l]&&((l+1)%c0.full_every==0)!=((src[l]+1)%c0.full_every==0)){
+            fprintf(stderr,"grow: with window %d / full_every %d, --layers %d moves layer %d (%s attention) to %d, which is %s;\n"
+                           "      the result would not match the original. Try another --layers.\n",
+                    c0.win,c0.full_every,Lnew,src[l],(src[l]+1)%c0.full_every==0?"full":"windowed",l,(l+1)%c0.full_every==0?"full":"windowed");
+            return 1; }
 
     int D=c0.D,KD=c0.KD,E=c0.n_exp>0?c0.n_exp:1,F0=c0.F,F1=c1.F;
     memcpy(P1+o1.emb,P0+o0.emb,(size_t)c0.V*D*4);
     P1[o1.nf]=0; memcpy(P1+o1.nf,P0+o0.nf,(size_t)D*4);
+    for(int k=0;k<c0.n_mtp;k++) memcpy(P1+o1.mtp[k],P0+o0.mtp[k],(size_t)D*D*4);
 
     /* how many times FFN unit j is duplicated, so w2 can be divided by it */
     int*cnt=(int*)calloc(F0,sizeof(int));
@@ -10568,13 +10585,15 @@ static int cmd_grow(int argc,char**argv){
     printf("[grow] %s -> %s\n", inpath, out);
     printf("[grow] layers %d -> %d  (%d inserted, zero-init identity)\n", Lold,Lnew,add);
     if(addF) printf("[grow] expert ffn %d -> %d  (noise %.3g on duplicated units)\n",F0,F1,noise);
-    printf("[grow] params %.2fM -> %.2fM  (%.2fx)\n", n0/1e6, n1/1e6, (double)n1/n0);
-    { /* active = everything except the 7 experts a token never routes to */
-      size_t a0=n0, a1=n1;
-      if(c0.n_exp>1){ a0-=(size_t)Lold*(c0.n_exp-1)*(2*(size_t)D*F0+(size_t)F0*D);
-                      a1-=(size_t)Lnew*(c0.n_exp-1)*(2*(size_t)D*F1+(size_t)F1*D); }
-      printf("[grow] active %.2fM -> %.2fM  (%.2fx)\n", a0/1e6, a1/1e6, (double)a1/a0);
-    }
+    { /* same accounting as `cudalm info`: top-k, attention gates, n-gram/engram memory */
+      MemCfg m; if(!mem_from_file(inpath,&m)) memset(&m,0,sizeof m);
+      int ag=t1_attg_file(inpath)>0, kl1[64]={0}; for(int l=0;l<Lnew;l++) kl1[l]=g_topkL[src[l]];
+      PStats s0,s1; pstats(&c0,&m,g_topk,g_topkL,ag,&s0); pstats(&c1,&m,g_topk,kl1,ag,&s1);
+      printf("[grow] backbone %.2fM -> %.2fM  (%.2fx)\n", s0.bb/1e6, s1.bb/1e6, s1.bb/s0.bb);
+      printf("[grow] total    %.2fM -> %.2fM  (%.2fx, with attn gates + memory table)\n", s0.tot/1e6, s1.tot/1e6, s1.tot/s0.tot);
+      printf("[grow] active   %.2fM -> %.2fM  (%.2fx, top-%d)\n", s0.act/1e6, s1.act/1e6, s1.act/s0.act, g_topk); }
+    if(add){ printf("[grow] inserted layers:"); for(int l=0,k=0;l<Lnew;l++) if(ident[l]) printf("%s%d",k++?",":" ",l);
+        printf("  (CUDALM_LR_BOOST_LAYERS + CUDALM_LR_BOOST speed them up; Muon and AdamW both honour it)\n"); }
     printf("[grow] VERIFY NOW -- layers-only growth must give an identical val loss:\n");
     printf("         cudalm eval %s <data> 20 1\n", in);
     printf("         cudalm eval %s <data> 20 1\n", out);
@@ -11094,7 +11113,7 @@ static void cmd_selftest(void){
      * full and sliding window, GQA grp=2. Pure kernel equivalence on random
      * fp16 operands; tolerance covers the fp16 rounding of P and dS. */
 #ifndef CUDALM_CPU
-    for(int wi=0;wi<4;wi++){   /* wi 2,3: hd 32 with one KV head (the LS4 MQA shape) */
+    for(int wi=0;wi<4;wi++){   /* wi 2,3: hd 32 with one KV head (an MQA shape) */
       int WIN=(wi&1)?37:0, B=2,T=200,H=4,KV=wi<2?2:1,hd=wi<2?64:32,D=H*hd,KD=KV*hd,N=B*T;
       size_t nq=(size_t)N*D, nk=(size_t)N*KD, nl=(size_t)B*H*T;
       __half*hq=(__half*)malloc(nq*2),*hg=(__half*)malloc(nq*2),*hk=(__half*)malloc(nk*2),*hv=(__half*)malloc(nk*2);

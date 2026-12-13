@@ -3,7 +3,7 @@
 #                          [--ext] [--no-opt] [--rebench] [--rerun] [--push] [--private]
 # Without --push it only writes <cudalm>/hfpub/<repo name>/ (checkpoint links, README.md) for review.
 # Card = export/hfpub/card.md with {{key}} slots; recipe JSON holds the hand-written parts (title, intro, images,
-# datasets, stages, examples) and may "include" a shared recipe. Scores of earlier models: export/hfpub/scores.json.
+# datasets, stages, examples) and may "include" a shared recipe. Scores of earlier models: export/hfpub/scores.json (local, created by --push).
 import argparse, difflib, glob, hashlib, json, math, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); HP = os.path.join(HERE, "hfpub")
@@ -183,7 +183,7 @@ def main():
         hf_files = (f"\nA {a.hf} transformers export (custom code, `trust_remote_code=True`) is at the repo root:\n"
                     f" - {w}: {mb(os.path.getsize(os.path.join(st, w)))}")
 
-    scores = json.load(open(os.path.join(HP, "scores.json"), encoding="utf-8"))
+    sp = os.path.join(HP, "scores.json"); scores = json.load(open(sp, encoding="utf-8")) if os.path.exists(sp) else {}
     rows = [dict(scores[c], label=scores[c]["label"]) for c in rec.get("compare", []) if c in scores and c != name] + [s]
     bench = table([("label", "(acc norm except LAMBADA)")] + [(t, HEAD[t]) for t in CORE] + [("ii", "\\*II"), ("density", "\\*\\*Intelligence Density")], rows)
     ext = ""

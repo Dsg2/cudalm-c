@@ -1,5 +1,5 @@
 @echo off
-rem pretrain <model> <corpus> [epochs=1] : s8w2 recipe from scratch (or resume if models\<model>.bin exists).
+rem pretrain <model> <corpus> [epochs=1] : reference recipe from scratch (or resume if models\<model>.bin exists).
 rem corpus = a folder from `cudalm data encode` / `data mix`, or a bare name under the data roots.
 rem Stop cleanly at any time with Ctrl+C in the TUI, or by creating models\<model>.bin.stop.
 setlocal
@@ -7,7 +7,7 @@ cd /d %~dp0..
 if "%~2"=="" (echo usage: pretrain ^<model^> ^<corpus^> [epochs=1] & exit /b 1)
 set EP=%3
 if "%EP%"=="" set EP=1
-call runs\s8w2env.bat %2
+call runs\refenv.bat %2
 set "CUDALM_SAMPLER=perm"
 set "CUDALM_SEED=1234"
 set "CUDALM_SAVE_EVERY=2000"

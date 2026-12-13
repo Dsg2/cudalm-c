@@ -1,4 +1,4 @@
-# E6: DCLM-baseline-1.0 slice (already the fastText top-10% of DCLM-pool) as an extra corpus for docsel (+dclmN).
+# DCLM-baseline-1.0 slice (already the fastText top-10% of DCLM-pool) as an extra tokenized corpus.
 #   dclmgen.py <tokenizer.json> <out .bin> <bench dir> <cache dir> [tokens=150e6]
 # Docs sharing a 13-word span with any bench test file are dropped (HellaSwag/WikiHow text is common on the web).
 import sys, os, re, random, urllib.request

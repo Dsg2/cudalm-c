@@ -1,4 +1,4 @@
-# E2: benchmark-format train splits as cloze text (gold answer written as the continuation) + a 10% dev carve-out.
+# Benchmark-format train splits as cloze text (gold answer written as the continuation) + a 10% dev carve-out.
 #   clozegen.py <tokenizer.json> <out .bin> <dev .tsv> <bench dir> <cache dir>
 # Train splits only: HellaSwag, ARC-E/C, PIQA, OpenBookQA, SciQ, CommonsenseQA, WinoGrande-xl. Prompts follow lmeval_prep.py
 # (ARC/PIQA "Question: ...\nAnswer: ...", HellaSwag "activity: ctx ending"). Every item sharing a 13-word or 50-char span

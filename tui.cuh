@@ -163,7 +163,7 @@ static const TCmd T_CMDS[]={
    {"ng f32","0",F_FLAG,"--ng-f32",0,"0|1","1 = keep an fp32 engram table fp32 in the GGUF (default 0: exported as q4)."}}},
  {"hfpub","Publish to HF","checkpoint + generated model card -> Hugging Face Hub (runs export" PSEP "hfpub.py: python + huggingface_hub)",
   {{"model","",F_MODEL},
-   {"repo","",F_TEXT,0,0,0,"Hub repo as user/name, e.g. Dsg2/LS3-Micro-Dense-Base. The repo name is also the card + file name\n"
+   {"repo","",F_TEXT,0,0,0,"Hub repo as user/name, e.g. user/my-model-Base. The repo name is also the card + file name\n"
     "unless 'card name' is set."},
    {"recipe","",F_PATH,0,0,".json","Recipe JSON with the hand-written card parts (title, intro, images, datasets, earlier stages, example prompts).\n"
     "A bare name is looked up in export" PSEP "hfpub" PSEP "recipes; a recipe may \"include\" a shared one."},

@@ -1,4 +1,4 @@
-# E3: grade-school arithmetic as answer-as-continuation text + a held-out dev benchmark (AM-dev).
+# Grade-school arithmetic as answer-as-continuation text + a held-out dev benchmark (AM-dev).
 #   arithgen.py <tokenizer.json> <out .bin> <dev .tsv> <bench arithmark.tsv> [train tokens=40e6] [dev items=5000]
 # Own templates over ArithMark-3's 16 topics (none copied from it). Family 0 of every topic is DEV ONLY: AM-dev is drawn
 # from it, train text never uses it. Train docs drop any problem sharing a 13-word or 50-char span with ArithMark.

@@ -19,3 +19,8 @@ _scratch/
 *_PLAN.md
 II_*.md
 *Training Analysis.md
+
+# hfpub: per-user model cards and scores stay local (recipes/example.json is the template)
+export/hfpub/scores.json
+export/hfpub/recipes/*
+!export/hfpub/recipes/example.json
