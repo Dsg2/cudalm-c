@@ -2,6 +2,9 @@
 
 ## Unreleased - 2026-12-04
 
+- **TUI Grow form: parameter preview.** Picking a model and a layer / FFN size shows backbone, total and active
+  params before -> after, the inserted layers, or why the grow would be refused, measured the same way as Model info
+  (`cudalm grow` prints the same report).
 - **`grow` fixes.** Per-layer settings in the model config move with their layers: `CUDALM_TOPK_L`,
   `CUDALM_MOE_AUX_LM` and `CUDALM_MOE_BIAS_LM` give each inserted layer its source layer's value, and
   `CUDALM_LR_BOOST_LAYERS` indices are renumbered like `NGRAM_LAYERS`. Before this, a model with per-layer top-k was

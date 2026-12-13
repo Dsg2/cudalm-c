@@ -670,6 +670,31 @@ static void t_new_stats(const TCmd*c, char vals[][T_MAXL]){
     pstats_print(&cf,&m,k,kl,env_i("CUDALM_ATTN_GATE",0)!=0);
     t_env_pop(); }
 
+/* Grow: params before -> after, with the Model info accounting. The model's saved memory / top-k / loop settings
+ * are applied for the measurement (environment wins, as for any command) and then restored. */
+static void t_grow_stats(const TCmd*c, char vals[][T_MAXL]){
+    int ci=(int)(c-T_CMDS), im=t_fi(ci,"in model"), il=t_fi(ci,"layers"), iff=t_fi(ci,"ffn");
+    if(im<0||!vals[im][0]) return;
+    char p[1100], mg[4]; double mb=0; Cfg c0; model_resolve(vals[im],p,sizeof p);
+    int r=model_hdr(p,&c0,mg,&mb); if(r<=0){ printf("\n  \x1b[31m%s: %s\x1b[0m\n",p,r<0?"cannot open":"not a model file"); return; }
+    char sp[1200]; snprintf(sp,sizeof sp,"%s.env",p); FILE*f=fopen(sp,"rb");
+    if(f){ char l[1024]; static const char*keep[]={"CUDALM_NGRAM","CUDALM_ENGRAM","CUDALM_TOPK","CUDALM_TOPK_L","CUDALM_ATTN_GATE",
+                                                  "CUDALM_LOOP","CUDALM_DEEP","CUDALM_EMB_E",0};
+        while(fgets(l,sizeof l,f)){ l[strcspn(l,"\r\n")]=0; char*eq=strchr(l,'='); if(!eq||l[0]=='#') continue; *eq=0;
+            int k=!strncmp(l,"NGRAM_",6); for(int i=0;keep[i]&&!k;i++) k=!strcmp(l,keep[i]);
+            if(k&&!getenv(l)) t_env_push(l,eq+1); }
+        fclose(f); }
+    Cfg c1=c0; if(il>=0&&atoi(vals[il])>0) c1.L=atoi(vals[il]); if(iff>=0&&atoi(vals[iff])>0) c1.F=atoi(vals[iff]); cfg_derive(&c1);
+    int kl[64], k=topk_parse(getenv("CUDALM_TOPK"),getenv("CUDALM_TOPK_L"),kl), src[64], ident[64];
+    const char*lo=getenv("CUDALM_LOOP"); int looped=(lo&&*lo&&strcmp(lo,"0"))||env_i("CUDALM_DEEP",0)>0;
+    printf("\n\x1b[1mparams\x1b[0m  layers %d -> %d, ffn %d -> %d%s\n",c0.L,c1.L,c0.F,c1.F,c0.n_exp>1?" (per expert)":"");
+    const char*e=grow_check(p,&c0,&c1,looped,src,ident);
+    if(!e) grow_report(p,&c0,&c1,src,ident,k,kl,"  ");
+    else { MemCfg m; int ag; model_side(p,&c0,&m,&ag); PStats s0; pstats(&c0,&m,k,kl,ag,&s0);
+        printf("  now: backbone %.2fM  total %.2fM  active %.2fM (top-%d)\n",s0.bb/1e6,s0.tot/1e6,s0.act/1e6,k);
+        printf("  \x1b[%sm%s\x1b[0m\n",strcmp(e,"nothing to grow")?"31":"2",strcmp(e,"nothing to grow")?e:"set layers and/or ffn to preview the grown model"); }
+    t_env_pop(); }
+
 /* help for the selected field: own text, else the env registry's; always 3 lines so the screen doesn't jump */
 static void t_help(const TFld*f, const char*v, const char*run){
     const char*h=f?f->help:run?run:"Run: create the model (F5 from anywhere).\nThe settings above are saved in its .bin.env and reapplied by every later command."; int n=0;
@@ -888,6 +913,7 @@ static void t_form(const TCmd*c){
         printf("\n%s [ Run ]\x1b[0m\n\n\x1b[2m%s\x1b[0m\n",sel==nv?"\x1b[7m>":" ",ok?cl:err);
         t_panel(c,V,1);
         if(t_is(c,"Train")) t_train_sched(c,V);
+        if(t_is(c,"Grow")) t_grow_stats(c,V);
         if(mode>=0){ printf("\n"); t_new_stats(c,V); }
         if(msg[0]) printf("\x1b[33m%s\x1b[0m\n",msg); msg[0]=0;
         printf("\x1b[%d;1H\x1b[2mUp/Down move  Enter edit/pick  Left/Right cycle choice  Del clear  F5 run  %sEsc back\x1b[0m",t_rows(),
@@ -1175,7 +1201,8 @@ static int tui_check(int argc,char**argv){
         printf("%-16s %s\n",c->title,ok?cl:err);
         if(c->grp==1||c->grp==3){ int np=t_panel(c,V,1); if(np) printf("  (%d problem%s)\n",np,np>1?"s":""); }
         if(t_is(c,"New model")){ t_mode(c,V); t_new_stats(c,V); }
-        if(t_is(c,"Train")) t_train_sched(c,V); }
+        if(t_is(c,"Train")) t_train_sched(c,V);
+        if(t_is(c,"Grow")) t_grow_stats(c,V); }
     return 0; }
 static int tui_main(void){
 #ifdef _WIN32

@@ -7979,24 +7979,35 @@ static int cmd_hf(int argc,char**argv){
             if(!o){ fprintf(stderr,"[hf] cannot copy %s\n",s); free(b); continue; } fwrite(b,1,n,o); fclose(o); free(b); } }
     else fprintf(stderr,"[hf] %s not found: tokenizer and modeling files not written\n",p);
     printf("[hf] %s -> %s: %d tensors, %.1f MB %s, %s params\n",m.path,argv[3],k,off/1048576.0,bf?"bf16":"fp32",pcomma(tot)); return 0; }
+/* header of a saved model (fp32 or quantized) -> config; 1 ok, 0 not a model file, -1 cannot open */
+static int model_hdr(const char*p,Cfg*c,char mg[4],double*mb){
+    FILE*f=fopen(p,"rb"); if(!f) return -1;
+    int h[256]={0}, ver=0, nh=0; size_t got=fread(mg,1,4,f);
+    if(!memcmp(mg,"TLQ1",4)){ nh=11; ver=4; } else if(!memcmp(mg,"TLQ2",4)){ nh=13; ver=5; } else nh=hdr_ints(mg,&ver);
+    if(got!=4||!nh||fread(h,4,nh,f)!=(size_t)nh){ fclose(f); return 0; }
+    lm_fseek64(f,0,SEEK_END); if(mb) *mb=lm_ftell64(f)/1048576.0; fclose(f);
+    cfg_from_hdr(c,h,ver); return 1; }
+/* memory table + attention gates of a saved model (sidecars first, else the environment); returns 1 if .opt.ng decided */
+static int model_side(const char*p,const Cfg*c,MemCfg*m,int*ag){
+    int ff=mem_from_file(p,m); if(!ff) mem_from_env(m,c->L);
+    *ag=t1_attg_file(p); if(*ag<0) *ag=env_i("CUDALM_ATTN_GATE",0)!=0;
+    g_fe_file=-1;
+    char sp[1200]; snprintf(sp,sizeof sp,"%s.opt",p); FILE*q=fopen(sp,"rb");   /* factorized embedding: the trained .opt.fe decides */
+    if(q){ fclose(q); g_fe_file=0; strcat(sp,".fe");
+        if((q=fopen(sp,"rb"))){ char m4[4]; int fh[4]; if(fread(m4,1,4,q)==4&&!memcmp(m4,"FES1",4)&&fread(fh,4,4,q)==4) g_fe_file=fh[0]; fclose(q); } }
+    return ff; }
 static int cmd_info(int argc,char**argv){
     if(argc<3){ fprintf(stderr,"usage: cudalm info <name|model.bin>  (config, saved settings, total/memory/active params)\n"); return 1; }
-    char p[1100]; model_resolve(argv[2],p,sizeof p); FILE*f=fopen(p,"rb"); if(!f){ fprintf(stderr,"cannot open %s\n",p); return 1; }
-    char mg[4]={0}; int h[256]={0}, ver=0, nh=0; size_t got=fread(mg,1,4,f);
-    if(!memcmp(mg,"TLQ1",4)){ nh=11; ver=4; } else if(!memcmp(mg,"TLQ2",4)){ nh=13; ver=5; } else nh=hdr_ints(mg,&ver);
-    if(got!=4||!nh||fread(h,4,nh,f)!=(size_t)nh){ fclose(f); fprintf(stderr,"%s: not a model file\n",p); return 1; }
-    lm_fseek64(f,0,SEEK_END); double mb=lm_ftell64(f)/1048576.0; fclose(f);
-    Cfg c; cfg_from_hdr(&c,h,ver); deep_apply(&c);
+    char p[1100]; model_resolve(argv[2],p,sizeof p); char mg[4]={0}; double mb=0; Cfg c;
+    int r=model_hdr(p,&c,mg,&mb); if(r<=0){ fprintf(stderr,r<0?"cannot open %s\n":"%s: not a model file\n",p); return 1; }
+    deep_apply(&c);
     printf("%s  (%.1f MB, %.4s)\n  D=%d L=%d H=%d KV=%d F=%d T=%d V=%d experts=%d%s win=%d full_every=%d mtp=%d\n",
            p,mb,mg,c.D,c.L,c.H,c.KV,c.F,c.T,c.V,c.n_exp,c.pool?" (UniPool)":"",c.win,c.full_every,c.n_mtp);
     if(c.mod){ printf("  layout:"); for(int l=0;l<c.L;l++){ int t=lyT(&c,l); printf(t==0?" D%d":t==1?" M%d":" P%d",t?lyE(&c,l):lyF(&c,l)); } printf("\n"); }
     char sp[1200]; snprintf(sp,sizeof sp,"%s.env",p); FILE*e=fopen(sp,"rb");
     if(e){ char l[1024]; printf("  config %s:\n",sp); while(fgets(l,sizeof l,e)){ l[strcspn(l,"\r\n")]=0; if(*l&&*l!='#') printf("    %s\n",l); } fclose(e); }
     else printf("  no model config yet (train writes one; untrained memory settings come from the environment)\n");
-    MemCfg m; int ff=mem_from_file(p,&m); if(!ff) mem_from_env(&m,c.L);
-    int ag=t1_attg_file(p); if(ag<0) ag=env_i("CUDALM_ATTN_GATE",0)!=0;
-    { snprintf(sp,sizeof sp,"%s.opt",p); FILE*q=fopen(sp,"rb"); if(q){ fclose(q); g_fe_file=0; strcat(sp,".fe");
-        if((q=fopen(sp,"rb"))){ char m4[4]; int fh[4]; if(fread(m4,1,4,q)==4&&!memcmp(m4,"FES1",4)&&fread(fh,4,4,q)==4) g_fe_file=fh[0]; fclose(q); } } }
+    MemCfg m; int ag, ff=model_side(p,&c,&m,&ag);
     if(fe_dim(c.D)) printf("  embedding: factorized E=%d (%s x %d + %d x %d)\n",fe_dim(c.D),pcomma(c.V),fe_dim(c.D),fe_dim(c.D),c.D);
     printf("  memory: %s (from %s)\n",mem_name(m.mode),ff?"trained .opt.ng":"config/environment");
     pstats_print(&c,&m,g_topk,g_topkL,ag); return 0; }
@@ -10472,6 +10483,45 @@ static void grow_sidecars(const char*in,const char*out,const int*src,const int*i
     snprintf(a,sizeof a,"%s.opt.fe",in); snprintf(b,sizeof b,"%s.opt.fe",out);
     if(lm_copyfile(a,b)) printf("[grow] factorized embedding %s -> %s\n",a,b);
 }
+/* grow plan: new layer l copies old layer src[l]; ident[l]=1 marks an inserted (zero-output) layer, spread evenly.
+ * Shared with the TUI preview. Returns NULL if c0 -> c1 is a valid grow, else the reason. */
+static const char*grow_check(const char*inpath,const Cfg*c0,const Cfg*c1,int looped,int*src,int*ident){
+    static char e[400];
+    if(c0->pool||c0->mod) return "UniPool / per-layer-layout models are not supported";
+    if(looped||c0->lp||c0->dL) return "CUDALM_LOOP / CUDALM_DEEP models are not supported";
+    snprintf(e,sizeof e,"%s.opt.x1",inpath);
+    if(lm_exists(e)){ snprintf(e,sizeof e,"%s.opt.x1 (Canon / shared-expert params) cannot be carried over yet",inpath); return e; }
+    if(c1->L<c0->L){ snprintf(e,sizeof e,"cannot shrink layers (%d -> %d)",c0->L,c1->L); return e; }
+    if(c1->F<c0->F){ snprintf(e,sizeof e,"cannot shrink ffn (%d -> %d)",c0->F,c1->F); return e; }
+    if(c1->L>64) return "layer offsets are sized for 64 layers";
+    if(c1->L==c0->L && c1->F==c0->F) return "nothing to grow";
+    int Lold=c0->L,Lnew=c1->L,add=Lnew-Lold,ni=0;
+    for(int k=0;k<Lold;k++){
+        src[ni]=k; ident[ni]=0; ni++;
+        int want=(int)(((long long)(k+1)*add)/Lold), have=(int)(((long long)k*add)/Lold);
+        for(int j=have;j<want && ni<Lnew;j++){ src[ni]=k; ident[ni]=1; ni++; }
+    }
+    while(ni<Lnew){ src[ni]=Lold-1; ident[ni]=1; ni++; }   /* rounding remainder */
+    /* sliding window: full_every picks full-attention layers by index, so a kept layer must keep its kind */
+    int fe=c0->full_every;
+    if(c0->win>0&&fe>0) for(int l=0;l<Lnew;l++)
+        if(!ident[l]&&((l+1)%fe==0)!=((src[l]+1)%fe==0)){
+            snprintf(e,sizeof e,"with window %d / full_every %d, %d layers moves layer %d (%s attention) to %d, which is %s: "
+                     "the result would not match the original, try another layer count",
+                     c0->win,fe,Lnew,src[l],(src[l]+1)%fe==0?"full":"windowed",l,(l+1)%fe==0?"full":"windowed");
+            return e; }
+    return NULL; }
+/* before -> after params with `info`'s accounting (top-k incl. per-layer, attention gates, n-gram/engram memory) */
+static void grow_report(const char*inpath,const Cfg*c0,const Cfg*c1,const int*src,const int*ident,int topk,const int*kl,const char*pre){
+    MemCfg m; int ag; model_side(inpath,c0,&m,&ag);
+    int kl1[64]={0}; for(int l=0;l<c1->L;l++) kl1[l]=kl[src[l]];
+    PStats s0,s1; pstats(c0,&m,topk,kl,ag,&s0); pstats(c1,&m,topk,kl1,ag,&s1);
+    const char*nm[3]={"backbone","total","active"}, *nt[3]={"","with attn gates + memory table","top-"};
+    double a[3]={s0.bb,s0.tot,s0.act}, b[3]={s1.bb,s1.tot,s1.act};
+    for(int i=0;i<3;i++){ printf("%s%-8s %8.2fM -> %8.2fM  (%.2fx",pre,nm[i],a[i]/1e6,b[i]/1e6,b[i]/a[i]);
+        if(i==1) printf(", %s",nt[1]); if(i==2) printf(", %s%d",nt[2],topk); printf(")\n"); }
+    if(c1->L>c0->L){ printf("%sinserted layers:",pre); for(int l=0,k=0;l<c1->L;l++) if(ident[l]) printf("%s%d",k++?",":" ",l);
+        printf("  (CUDALM_LR_BOOST_LAYERS + CUDALM_LR_BOOST speed them up)\n"); } }
 static int cmd_grow(int argc,char**argv){
     if(argc<4){ fprintf(stderr,
         "usage: cudalm grow <in|name> <out.bin> [--layers N] [--ffn F] [--noise x]\n"
@@ -10494,42 +10544,20 @@ static int cmd_grow(int argc,char**argv){
     else model_path(in,inpath,sizeof(inpath));
 
     Cfg c0; Tok*tk=NULL; float*P0=model_load_full(inpath,&c0,&tk);
-    if(P0&&(c0.pool||c0.mod)){ fprintf(stderr,"grow: UniPool / per-layer-layout models not supported\n"); return 1; }
-    if(c0.lp||c0.dL){ fprintf(stderr,"grow: CUDALM_LOOP / CUDALM_DEEP models not supported\n"); return 1; }
-    { char x[1100]; snprintf(x,sizeof x,"%s.opt.x1",inpath);
-      if(lm_exists(x)){ fprintf(stderr,"grow: %s (Canon / shared-expert params) cannot be carried over yet\n",x); return 1; } }
-    if(!tk){ fprintf(stderr,"%s has no bundled tokenizer\n",inpath); return 1; }
     Cfg c1=c0;
     if(newL) c1.L=newL;
     if(newF) c1.F=newF;
     cfg_derive(&c1);
-    if(c1.L<c0.L){ fprintf(stderr,"cannot shrink layers (%d -> %d)\n",c0.L,c1.L); return 1; }
-    if(c1.F<c0.F){ fprintf(stderr,"cannot shrink ffn (%d -> %d)\n",c0.F,c1.F); return 1; }
-    if(c1.L>64){ fprintf(stderr,"layer offsets are sized for 64 layers\n"); return 1; }
-    if(c1.L==c0.L && c1.F==c0.F){ fprintf(stderr,"nothing to grow\n"); return 1; }
+    int src[64],ident[64];
+    const char*ge=grow_check(inpath,&c0,&c1,0,src,ident); if(ge){ fprintf(stderr,"grow: %s\n",ge); return 1; }
+    if(!tk){ fprintf(stderr,"%s has no bundled tokenizer\n",inpath); return 1; }
 
     Off o0,o1; calc_offsets(&c0,&o0); calc_offsets(&c1,&o1);
     size_t n0=param_count(&c0), n1=param_count(&c1);
     float*P1=(float*)calloc(n1,4);
     if(!P1){ fprintf(stderr,"OOM allocating %.1f MB\n",n1*4/1e6); return 1; }
 
-    /* Which new layers are copies and which are inserted identities. Spread the
-     * insertions evenly rather than appending them all at the end. */
     int Lold=c0.L,Lnew=c1.L,add=Lnew-Lold;
-    int src[64],ident[64],ni=0;
-    for(int k=0;k<Lold;k++){
-        src[ni]=k; ident[ni]=0; ni++;
-        int want=(int)(((long long)(k+1)*add)/Lold), have=(int)(((long long)k*add)/Lold);
-        for(int j=have;j<want && ni<Lnew;j++){ src[ni]=k; ident[ni]=1; ni++; }
-    }
-    while(ni<Lnew){ src[ni]=Lold-1; ident[ni]=1; ni++; }   /* rounding remainder */
-    /* sliding window: full_every picks full-attention layers by index, so a kept layer must keep its kind */
-    if(c0.win>0&&c0.full_every>0) for(int l=0;l<Lnew;l++)
-        if(!ident[l]&&((l+1)%c0.full_every==0)!=((src[l]+1)%c0.full_every==0)){
-            fprintf(stderr,"grow: with window %d / full_every %d, --layers %d moves layer %d (%s attention) to %d, which is %s;\n"
-                           "      the result would not match the original. Try another --layers.\n",
-                    c0.win,c0.full_every,Lnew,src[l],(src[l]+1)%c0.full_every==0?"full":"windowed",l,(l+1)%c0.full_every==0?"full":"windowed");
-            return 1; }
 
     int D=c0.D,KD=c0.KD,E=c0.n_exp>0?c0.n_exp:1,F0=c0.F,F1=c1.F;
     memcpy(P1+o1.emb,P0+o0.emb,(size_t)c0.V*D*4);
@@ -10585,15 +10613,7 @@ static int cmd_grow(int argc,char**argv){
     printf("[grow] %s -> %s\n", inpath, out);
     printf("[grow] layers %d -> %d  (%d inserted, zero-init identity)\n", Lold,Lnew,add);
     if(addF) printf("[grow] expert ffn %d -> %d  (noise %.3g on duplicated units)\n",F0,F1,noise);
-    { /* same accounting as `cudalm info`: top-k, attention gates, n-gram/engram memory */
-      MemCfg m; if(!mem_from_file(inpath,&m)) memset(&m,0,sizeof m);
-      int ag=t1_attg_file(inpath)>0, kl1[64]={0}; for(int l=0;l<Lnew;l++) kl1[l]=g_topkL[src[l]];
-      PStats s0,s1; pstats(&c0,&m,g_topk,g_topkL,ag,&s0); pstats(&c1,&m,g_topk,kl1,ag,&s1);
-      printf("[grow] backbone %.2fM -> %.2fM  (%.2fx)\n", s0.bb/1e6, s1.bb/1e6, s1.bb/s0.bb);
-      printf("[grow] total    %.2fM -> %.2fM  (%.2fx, with attn gates + memory table)\n", s0.tot/1e6, s1.tot/1e6, s1.tot/s0.tot);
-      printf("[grow] active   %.2fM -> %.2fM  (%.2fx, top-%d)\n", s0.act/1e6, s1.act/1e6, s1.act/s0.act, g_topk); }
-    if(add){ printf("[grow] inserted layers:"); for(int l=0,k=0;l<Lnew;l++) if(ident[l]) printf("%s%d",k++?",":" ",l);
-        printf("  (CUDALM_LR_BOOST_LAYERS + CUDALM_LR_BOOST speed them up; Muon and AdamW both honour it)\n"); }
+    grow_report(inpath,&c0,&c1,src,ident,g_topk,g_topkL,"[grow] ");
     printf("[grow] VERIFY NOW -- layers-only growth must give an identical val loss:\n");
     printf("         cudalm eval %s <data> 20 1\n", in);
     printf("         cudalm eval %s <data> 20 1\n", out);
