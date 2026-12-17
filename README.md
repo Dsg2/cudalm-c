@@ -498,6 +498,10 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
   - `CUDALM_SWF=0`: computes the expert W13 GEMM with cuBLAS and SwiGLU as a separate pass, instead of one fused kernel.
   - `CUDALM_SWB=0`: without the stash, recomputes the expert forward in the backward instead of the fused expert backward
     kernel (W13 and W2ᵀ products, SwiGLU backward and the gate gradient in one pass).
+  - `CUDALM_SW_RASTER=0`: runs the fused expert kernels' tiles in the old order (row tile fastest) instead of all
+    column tiles of a row tile back to back.
+  - `CUDALM_MOE_STASH=0`: no per-layer bf16 gate/up stash, so every MoE layer recomputes X·W13 in the fused backward.
+    By default as many layers as free VRAM allows keep it (bit-identical); `CUDALM_MOE_STASH_L=n` caps the count.
   - `CUDALM_FA32=0`: runs head dim 32 on the older wmma attention kernels instead of the FA2 ones.
   - `CUDALM_MUON_BF16=0`: runs Muon's Newton-Schulz iterations in fp32 instead of bf16 (fp32 accumulate).
   - `CUDALM_FA_CP=0`: turns off the cp.async tile prefetch in the FA2 attention kernels.

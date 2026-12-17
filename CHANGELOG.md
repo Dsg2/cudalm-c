@@ -2,6 +2,16 @@
 
 ## Unreleased - 2026-12-04
 
+- **MoE training about 13-16% faster (bit-exact).** On a 200M top-3 MoE, 47.3k -> 53.6k tok/s; looped with
+  `CUDALM_ACCUM`, 22.9k -> 26.6k.
+  - The fused expert kernels walk all column tiles of one row tile back to back, so each input tile is read from L2
+    instead of DRAM once per column tile (+7.7% alone). `CUDALM_SW_RASTER=0` restores the old order.
+  - Per-layer bf16 gate/up stash on the merged expert path: the forward keeps z,u for as many MoE layers as free
+    VRAM allows (last layers first), and their backward runs an r-only kernel (dO·W2ᵀ plus the SwiGLU epilogue,
+    a third of the fused kernel's MMAs) instead of recomputing X·W13. Results are bit-identical to the recompute.
+    `CUDALM_MOE_STASH_L=n` caps the layer count, `CUDALM_MOE_STASH=0` turns it off. The old fp32 full stash still
+    applies on paths that do not use the merged fused backward.
+  - Selftest checks stash vs recompute and both raster orders for exact equality on a multi-tile expert shape.
 - **Training VRAM: about 44% less on MoE models, same speed.** Train arenas no longer allocate dense-FFN scratch for
   MoE layers (or MoE scratch for dense ones); MoE up/gradient buffers are allocated on first use and sized for the
   expert path that actually runs, and several backward buffers share memory. A 16-layer MoE model at batch 15 drops

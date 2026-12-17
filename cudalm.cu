@@ -3346,8 +3346,14 @@ static void sb_atb(const float*A,size_t sa,const float*B,size_t sb,float*C,size_
  *      need them, and those come before the rest of the env-var block. ----
  * CUDALM_MOE_STASH: keep the expert forward's gp/up/yp per layer instead of
  * recomputing w1/w3/w2 in the backward pass. Costs (2*N*F + N*D)*4*L bytes and
- * saves ~9% of all training FLOPs. Cleared automatically if VRAM is short. */
-static int g_moe_stash=1;
+ * saves ~9% of all training FLOPs. Cleared automatically if VRAM is short.
+ * S-2: on train arenas whose MoE layers take the merged fused bf16 path (swst_ok) the stash is instead
+ * bf16 gu only (guS), on the last g_stash_L eligible layers (-1 = all; CUDALM_MOE_STASH_L, moe_stash_decide). */
+static int g_moe_stash=1, g_stash_L=-1, g_stash_cap=-1;
+static int swst_ok(int l,int N);
+static int swst_n(int N){ int M=0; for(int l=0;l<gC.L;l++) M+=swst_ok(l,N); return M; }
+/* layers of a train arena that get a bf16 gu stash; *old = the arena uses the old fp32-sized full stash instead */
+static int swst_S(int N,int*old){ int M=swst_n(N); *old=g_moe_stash&&!M; return !g_moe_stash?0:g_stash_L>=0&&g_stash_L<M?g_stash_L:M; }
 #ifndef CUDALM_CPU
 static int g_moemrg=1;      /* CUDALM_MOE_MERGE */
 #else
@@ -3396,6 +3402,7 @@ typedef struct { int N, tr;   /* tr: training step (BF16 FFN/MoE paths); eval/se
     /* CUDALM_MOE_STASH: per-layer copies of the expert forward's gp/up/yp, so
      * moe_backward does not have to re-run w1/w3/w2. NULL = recompute. */
     float **gpS,**upS,**ypS;
+    float **guS;                /* S-2: bf16 gu [mrgK*N,2F] of the merged fused path, per chosen layer (NULL = recompute) */
     int   *d_cnt;
     /* ---- fp16 attention operands (g_fp16 only) ----
      * Q/K/V are per layer because backward re-reads the forward's values; dA is
@@ -3534,12 +3541,13 @@ static GA* ga_new(int N,int train){
         /* merged top-K (training): Xp/ap/yp/dyp/dap/dXp double as bf16 [K*N] rows, gp as bf16 [K*N,2F] */
         a->mrgK=train&&g_moemrg?K:0; size_t km=a->mrgK>2?a->mrgK:2, kg=a->mrgK>1?a->mrgK:1;
         a->Xp=(float*)dmalloc(ND*2*km); a->ap=(float*)dmalloc(NF*2*km);
-        /* with the stash on, the shared gp/up/yp are never read -- every use
+        /* with the old full stash on, the shared gp/up/yp are never read -- every use
          * goes through gpS/upS/ypS. Skipping them returns 52 MB, which is the
          * difference between the stash fitting and not. */
         /* up: fp32 expert paths only (eval arenas; a train arena on fallback or in-process eval). A merged train
          * arena keeps it in gp's 2nd slice: only the merged path uses gp past NF, and it never reads up. */
-        if(!(train && g_moe_stash)){
+        int old=0, S=train?swst_S(N,&old):0; old&=train;
+        if(!old){
             a->gp=(float*)dmalloc(NF*4*kg);
             if(!train||full){ a->up=(float*)dmalloc(NF*4); a->yp=(float*)dmalloc(ND*2*km); a->upB=NF*4; }
             else if(kg>1){ a->up=a->gp+NF; a->upB=NF*4; }
@@ -3550,10 +3558,12 @@ static GA* ga_new(int N,int train){
             a->dyp=(float*)dmalloc(ND*2*km); a->dXp=(float*)dmalloc(ND*2*km);
             /* yp is dead once the forward has combined it, and every dgate kernel reads its yp row before writing
              * the same dyp row, so without the stash they share one buffer */
-            if(!g_moe_stash&&!full) a->yp=a->dyp;
+            if(!old&&!full) a->yp=a->dyp;
             if(full){ a->dap=(float*)dmalloc(NF*2*km); a->dgp=(float*)dmalloc(NF*4); a->dup=(float*)dmalloc(NF*4);
                       a->dapB=NF*2*km; a->dgpB=a->dupB=NF*4; }
-            if(g_moe_stash){
+            if(S){ a->guS=(float**)calloc(L,sizeof(float*));   /* the last S eligible layers */
+                for(int l=L-1,c=0;l>=0&&c<S;l--) if(swst_ok(l,N)){ a->guS[l]=(float*)dmalloc(a->mrgK*NF*4); c++; } }
+            if(old){
                 a->gpS=(float**)malloc(sizeof(float*)*L); a->upS=(float**)malloc(sizeof(float*)*L);
                 a->ypS=(float**)malloc(sizeof(float*)*L);
                 for(int l=0;l<L;l++){ if(!lyT(&gC,l)){ a->gpS[l]=a->upS[l]=a->ypS[l]=NULL; continue; }
@@ -3718,7 +3728,9 @@ static size_t ga_bytes(int N,int train){
     if(gC.n_exp>0){
         size_t E=(size_t)gC.n_exp, K=g_topk<1?1:g_topk; if(K>E) K=E;
         size_t Np=moe_np(N), PD=Np*D, PF=Np*F;              /* expert scratch is capacity-padded */
-        size_t km=train&&g_moemrg&&K>2?K:2, kg=train&&g_moemrg&&K>1?K:1, st=train&&g_moe_stash;  /* merged: K*N bf16 rows */
+        int old=0, S=train?swst_S(N,&old):0;
+        size_t km=train&&g_moemrg&&K>2?K:2, kg=train&&g_moemrg&&K>1?K:1, st=train&&old;  /* merged: K*N bf16 rows */
+        tot += (size_t)S*K*PF;                                /* guS: bf16 [K*N,2F] per stashed layer (Np==N) */
         tot += (size_t)L*((size_t)N*E + 2*K*N + K*Np) + (size_t)N*E + E;   /* rprobs/gate/assign/perm, rt, d_cnt */
         tot += (PD + PF)*km/2;                                /* Xp, ap */
         if(!st) tot += PF*kg + (!train||full ? PF + PD*km/2 : 0);   /* gp; up, yp (train: lazy or aliased) */
@@ -4141,14 +4153,18 @@ __device__ __forceinline__ void sw_wait1(void){
     asm volatile("cp.async.wait_group 1;\n"::);
 #endif
 }
-__global__ __launch_bounds__(256) void k_w13_swig(const hbf*__restrict__ X,const hbf*__restrict__ W,hbf*ap,hbf*gu,SwOff so,int D,int F){
+/* S-1 (CUDALM_SW_RASTER, default 1): 1-D grid of nt*ny tiles; ras=1 runs the ny column tiles of a row tile back
+ * to back (they share its X/dO rows in L2), ras=0 the old row-tile-fastest order */
+static int g_swras=1;
+__device__ __forceinline__ void sw_tile(int ny,int ras,int&t,int&y){ int b=blockIdx.x, nt=gridDim.x/ny; t=ras?b/ny:b%nt; y=ras?b%ny:b/nt; }
+__global__ __launch_bounds__(256) void k_w13_swig(const hbf*__restrict__ X,const hbf*__restrict__ W,hbf*ap,hbf*gu,SwOff so,int D,int F,int ny,int ras){
 #if CA_AMP
     constexpr int LA=SW_BK+8, LB=2*SW_BN+8;
     __shared__ __align__(16) hbf sA[2][SW_BM*LA], sB[2][SW_BK*LB];
-    int t=blockIdx.x, e=0, r0=0;
+    int t, y, e=0, r0=0; sw_tile(ny,ras,t,y);
     for(;e<so.E;e++){ int nt=(so.off[e+1]-so.off[e]+SW_BM-1)/SW_BM; if(t<nt){ r0=so.off[e]+t*SW_BM; break; } t-=nt; }
     if(e>=so.E) return;
-    const int rend=so.off[e+1], j0=blockIdx.y*SW_BN, F2=2*F; const hbf*We=W+(size_t)e*D*F2;
+    const int rend=so.off[e+1], j0=y*SW_BN, F2=2*F; const hbf*We=W+(size_t)e*D*F2;
     const int w=threadIdx.x>>5, ln=threadIdx.x&31, g=ln>>2, tq=ln&3, wm=w&3, wn=w>>2;
     float acc[2][8][4];
 #pragma unroll
@@ -4213,28 +4229,41 @@ __global__ void k_gather3_bfm(const float*src,const float*dout,const int*perm,co
 __global__ void k_dgate_red(const float*part,const int*perm,float*d_gate,int np,int KN){
     int j=blockIdx.x*blockDim.x+threadIdx.x; if(j>=KN) return;
     float s=0.f; for(int c=0;c<np;c++) s+=part[(size_t)j*np+c]; d_gate[perm[j]]=s; }
-template<int BK,int MB> __global__ __launch_bounds__(256,MB) void k_moe_bwd_fused(const hbf*__restrict__ X,const hbf*__restrict__ G,const hbf*__restrict__ W13,
-        const hbf*__restrict__ W2,const float*__restrict__ gate,const int*__restrict__ perm,hbf*ap,hbf*dgu,float*part,SwOff so,int D,int F){
+/* RO=1 (S-2, k_moe_bwd_r): z,u come from the forward's bf16 gu stash (dgu holds it on entry, read before the
+ * K-loop), so the K-loop computes only r = dO W2^T: no X/W13 tiles, 1/3 of the MMAs; dgu is written in place.
+ * Same z,u bits (same 16-k MMA chunks, same order, same bf16 rounding as k_w13_swig) and the same epilogue,
+ * so RO=1 and RO=0 are bit-identical. Epilogue tiles go through smem for 16 B stores (RO: 2 buffers, 2 rounds). */
+template<int BK,int MB,int RO> __global__ __launch_bounds__(256,MB) void k_moe_bwd_fused(const hbf*__restrict__ X,const hbf*__restrict__ G,const hbf*__restrict__ W13,
+        const hbf*__restrict__ W2,const float*__restrict__ gate,const int*__restrict__ perm,hbf*ap,hbf*dgu,float*part,SwOff so,int D,int F,int ny,int ras){
 #if CA_AMP
-    constexpr int LA=BK+8, LB=2*SW_BN+8, SA=SW_BM*LA, SB=BK*LB, SC=SW_BN*LA, ST=2*SA+SB+SC;
+    constexpr int LA=BK+8, LB=2*SW_BN+8, SA=SW_BM*LA, SB=RO?0:BK*LB, SC=SW_BN*LA, ST=(RO?1:2)*SA+SB+SC;
     extern __shared__ __align__(16) hbf swsm[];
-    int t=blockIdx.x, e=0, r0=0;
+    int t, y, e=0, r0=0; sw_tile(ny,ras,t,y);
     for(;e<so.E;e++){ int nt=(so.off[e+1]-so.off[e]+SW_BM-1)/SW_BM; if(t<nt){ r0=so.off[e]+t*SW_BM; break; } t-=nt; }
     if(e>=so.E) return;
-    const int rend=so.off[e+1], j0=blockIdx.y*SW_BN, F2=2*F; const hbf *We=W13+(size_t)e*D*F2, *W2e=W2+(size_t)e*F*D;
+    const int rend=so.off[e+1], j0=y*SW_BN, F2=2*F; const hbf *We=W13+(size_t)e*D*F2, *W2e=W2+(size_t)e*F*D;
     const int w=threadIdx.x>>5, ln=threadIdx.x&31, g=ln>>2, tq=ln&3, wm=w&3, wn=w>>2;
-    float acc[2][8][4], rr[2][4][4];
+    float acc[2][8][4], rr[2][4][4]; hbf2 zs[2][2][4], us[2][2][4];
 #pragma unroll
     for(int i=0;i<2;i++){
 #pragma unroll
         for(int q=0;q<8;q++){ acc[i][q][0]=acc[i][q][1]=acc[i][q][2]=acc[i][q][3]=0.f; }
 #pragma unroll
         for(int q=0;q<4;q++){ rr[i][q][0]=rr[i][q][1]=rr[i][q][2]=rr[i][q][3]=0.f; } }
+    if(RO){
+#pragma unroll
+        for(int i=0;i<2;i++)
+#pragma unroll
+            for(int h=0;h<2;h++){ int row=r0+wm*32+i*16+g+8*h;
+#pragma unroll
+                for(int q=0;q<4;q++){ int col=j0+wn*32+q*8+2*tq; if(row>=rend||col>=F) continue;
+                    zs[i][h][q]=*(const hbf2*)(dgu+(size_t)row*F2+col); us[i][h][q]=*(const hbf2*)(dgu+(size_t)row*F2+F+col); } } }
     auto load=[&](int st,int k0){
-        hbf *sX=swsm+st*ST, *sG=sX+SA, *sW=sG+SA, *sV=sW+SB;
+        hbf *sX=swsm+st*ST, *sG=RO?sX:sX+SA, *sW=sG+SA, *sV=sW+SB;
         for(int i=threadIdx.x;i<SW_BM*(BK/8);i+=256){ int r=i/(BK/8), c=(i%(BK/8))*8; bool ok=r0+r<rend;
-            sw_cp(&sX[r*LA+c],X+(size_t)(r0+r)*D+k0+c,ok); sw_cp(&sG[r*LA+c],G+(size_t)(r0+r)*D+k0+c,ok); }
-        for(int i=threadIdx.x;i<BK*(2*SW_BN/8);i+=256){ int r=i/(2*SW_BN/8), c=(i%(2*SW_BN/8))*8, up=c>=SW_BN, jc=j0+c-(up?SW_BN:0);
+            if(!RO) sw_cp(&sX[r*LA+c],X+(size_t)(r0+r)*D+k0+c,ok);
+            sw_cp(&sG[r*LA+c],G+(size_t)(r0+r)*D+k0+c,ok); }
+        if(!RO) for(int i=threadIdx.x;i<BK*(2*SW_BN/8);i+=256){ int r=i/(2*SW_BN/8), c=(i%(2*SW_BN/8))*8, up=c>=SW_BN, jc=j0+c-(up?SW_BN:0);
             sw_cp(&sW[r*LB+c],We+(size_t)(k0+r)*F2+(up?F:0)+jc,jc<F); }
         for(int i=threadIdx.x;i<SW_BN*(BK/8);i+=256){ int r=i/(BK/8), c=(i%(BK/8))*8;
             sw_cp(&sV[r*LA+c],W2e+(size_t)(j0+r)*D+k0+c,j0+r<F); }
@@ -4244,32 +4273,34 @@ template<int BK,int MB> __global__ __launch_bounds__(256,MB) void k_moe_bwd_fuse
     for(int kc=0;kc<nk;kc++){
         if(kc+1<nk) load((kc+1)&1,(kc+1)*BK); else sw_commit();
         sw_wait1(); __syncthreads();
-        const hbf *sX=swsm+(kc&1)*ST, *sG=sX+SA, *sW=sG+SA, *sV=sW+SB;
+        const hbf *sX=swsm+(kc&1)*ST, *sG=RO?sX:sX+SA, *sW=sG+SA, *sV=sW+SB;
 #pragma unroll
         for(int kk=0;kk<BK/16;kk++){
             unsigned af[2][4], gf[2][4], bf[8][2], vf[4][2];
 #pragma unroll
-            for(int i=0;i<2;i++){ int o=(wm*32+i*16+(ln&15))*LA+kk*16+8*(ln>>4); sw_ld4(af[i],sX+o,0); sw_ld4(gf[i],sG+o,0); }
+            for(int i=0;i<2;i++){ int o=(wm*32+i*16+(ln&15))*LA+kk*16+8*(ln>>4); if(!RO) sw_ld4(af[i],sX+o,0); sw_ld4(gf[i],sG+o,0); }
+            if(!RO){
 #pragma unroll
             for(int p=0;p<4;p++){ int nb=(p<2?0:SW_BN)+wn*32+16*(p&1); unsigned r[4];
                 sw_ld4(r,sW+(16*kk+(ln&7)+8*((ln>>3)&1))*LB+nb+8*(ln>>4),1);
-                int q=(p<2?0:4)+2*(p&1); bf[q][0]=r[0]; bf[q][1]=r[1]; bf[q+1][0]=r[2]; bf[q+1][1]=r[3]; }
+                int q=(p<2?0:4)+2*(p&1); bf[q][0]=r[0]; bf[q][1]=r[1]; bf[q+1][0]=r[2]; bf[q+1][1]=r[3]; } }
 #pragma unroll
             for(int p=0;p<2;p++){ unsigned r[4];
                 sw_ld4(r,sV+(wn*32+16*p+(ln&7)+8*(ln>>4))*LA+16*kk+8*((ln>>3)&1),0);
                 vf[2*p][0]=r[0]; vf[2*p][1]=r[1]; vf[2*p+1][0]=r[2]; vf[2*p+1][1]=r[3]; }
 #pragma unroll
             for(int i=0;i<2;i++){
+                if(!RO){
 #pragma unroll
-                for(int q=0;q<8;q++) sw_mma(acc[i][q],af[i],bf[q]);
+                for(int q=0;q<8;q++) sw_mma(acc[i][q],af[i],bf[q]); }
 #pragma unroll
                 for(int q=0;q<4;q++) sw_mma(rr[i][q],gf[i],vf[q]); }
         }
         __syncthreads();
     }
-    const int npart=2*gridDim.y;
-    constexpr int PA=SW_BN+8, PD=2*SW_BN+8;   /* epilogue tiles staged in smem, then 16 B coalesced stores */
-    hbf *oA=swsm, *oD=swsm+SW_BM*PA;
+    const int npart=2*ny;
+    constexpr int PA=SW_BN+8, NB=SW_BM*PA;   /* epilogue tiles ap | dgu gate half | dgu up half */
+    hbf2 sv[2][2][4];
     __syncthreads();
 #pragma unroll
     for(int i=0;i<2;i++)
@@ -4277,45 +4308,63 @@ template<int BK,int MB> __global__ __launch_bounds__(256,MB) void k_moe_bwd_fuse
         for(int h=0;h<2;h++){ int lr=wm*32+i*16+g+8*h, row=r0+lr; bool rok=row<rend; float gt=rok?gate[perm[row]]:0.f, ps=0.f;
 #pragma unroll
             for(int q=0;q<4;q++){ int lc=wn*32+q*8+2*tq, col=j0+lc; if(!rok||col>=F) continue;
-                float2 z=__bfloat1622float2(__floats2bfloat162_rn(acc[i][q][2*h],acc[i][q][2*h+1])),
-                       u=__bfloat1622float2(__floats2bfloat162_rn(acc[i][q+4][2*h],acc[i][q+4][2*h+1]));
+                float2 z=__bfloat1622float2(RO?zs[i][h][q]:__floats2bfloat162_rn(acc[i][q][2*h],acc[i][q][2*h+1])),
+                       u=__bfloat1622float2(RO?us[i][h][q]:__floats2bfloat162_rn(acc[i][q+4][2*h],acc[i][q+4][2*h+1]));
                 float r0_=rr[i][q][2*h], r1_=rr[i][q][2*h+1];
                 float s0=1.f/(1.f+__expf(-z.x)), s1=1.f/(1.f+__expf(-z.y));
                 hbf2 a2=__floats2bfloat162_rn(z.x*s0*u.x, z.y*s1*u.y); float2 a=__bfloat1622float2(a2);
-                *(hbf2*)(oA+lr*PA+lc)=a2; ps+=r0_*a.x+r1_*a.y;
+                *(hbf2*)(swsm+lr*PA+lc)=a2; ps+=r0_*a.x+r1_*a.y;
                 float2 d=__bfloat1622float2(__floats2bfloat162_rn(gt*r0_,gt*r1_));
-                *(hbf2*)(oD+lr*PD+lc)=__floats2bfloat162_rn(d.x*u.x*(s0+z.x*s0*(1.f-s0)), d.y*u.y*(s1+z.y*s1*(1.f-s1)));
-                *(hbf2*)(oD+lr*PD+SW_BN+lc)=__floats2bfloat162_rn(d.x*z.x*s0, d.y*z.y*s1); }
+                *(hbf2*)(swsm+NB+lr*PA+lc)=__floats2bfloat162_rn(d.x*u.x*(s0+z.x*s0*(1.f-s0)), d.y*u.y*(s1+z.y*s1*(1.f-s1)));
+                hbf2 v=__floats2bfloat162_rn(d.x*z.x*s0, d.y*z.y*s1);
+                if(RO) sv[i][h][q]=v; else *(hbf2*)(swsm+2*NB+lr*PA+lc)=v; }
             ps+=__shfl_xor_sync(0xffffffffu,ps,1); ps+=__shfl_xor_sync(0xffffffffu,ps,2);
-            if(rok&&tq==0) part[(size_t)row*npart+2*blockIdx.y+wn]=ps; }
-    __syncthreads();
-    for(int i=threadIdx.x;i<SW_BM*(SW_BN/8);i+=256){ int r=i/(SW_BN/8), c=(i%(SW_BN/8))*8;
-        if(r0+r<rend&&j0+c<F) *(uint4*)(ap+(size_t)(r0+r)*F+j0+c)=*(const uint4*)(oA+r*PA+c); }
-    for(int i=threadIdx.x;i<SW_BM*(2*SW_BN/8);i+=256){ int r=i/(2*SW_BN/8), c=(i%(2*SW_BN/8))*8, up=c>=SW_BN, jc=j0+c-(up?SW_BN:0);
-        if(r0+r<rend&&jc<F) *(uint4*)(dgu+(size_t)(r0+r)*F2+(up?F:0)+jc)=*(const uint4*)(oD+r*PD+c); }
+            if(rok&&tq==0) part[(size_t)row*npart+2*y+wn]=ps; }
+    auto st=[&](const hbf*o,hbf*dst,int ld){
+        for(int i=threadIdx.x;i<SW_BM*(SW_BN/8);i+=256){ int r=i/(SW_BN/8), c=(i%(SW_BN/8))*8;
+            if(r0+r<rend&&j0+c<F) *(uint4*)(dst+(size_t)(r0+r)*ld+j0+c)=*(const uint4*)(o+r*PA+c); } };
+    __syncthreads(); st(swsm,ap,F); st(swsm+NB,dgu,F2);
+    if(RO){ __syncthreads();
+#pragma unroll
+        for(int i=0;i<2;i++)
+#pragma unroll
+            for(int h=0;h<2;h++){ int lr=wm*32+i*16+g+8*h;
+#pragma unroll
+                for(int q=0;q<4;q++){ int lc=wn*32+q*8+2*tq; if(r0+lr<rend&&j0+lc<F) *(hbf2*)(swsm+lr*PA+lc)=sv[i][h][q]; } }
+        __syncthreads(); st(swsm,dgu+F,F2); }
+    else st(swsm+2*NB,dgu+F,F2);
 #endif
 }
 static int g_swb=1;
-template<int BK,int MB> static void swb_go(dim3 gr,const hbf*X,const hbf*G,const hbf*W13,const hbf*W2,const float*gate,const int*perm,
-                                           hbf*ap,hbf*dgu,float*part,const SwOff&so,int D,int F){
-    constexpr int ST=2*SW_BM*(BK+8)+BK*(2*SW_BN+8)+SW_BN*(BK+8); const int smb=2*ST*2;
-    static int attr=0; if(!attr){ ck(cudaFuncSetAttribute(k_moe_bwd_fused<BK,MB>,cudaFuncAttributeMaxDynamicSharedMemorySize,smb),"swb smem"); attr=1; }
-    k_moe_bwd_fused<BK,MB><<<gr,256,smb>>>(X,G,W13,W2,gate,perm,ap,dgu,part,so,D,F); }
-static void moe_bwd_fused(const hbf*X,const hbf*G,const hbf*W13,const hbf*W2,const float*gate,const int*perm,hbf*ap,hbf*dgu,float*part,
+template<int BK,int MB,int RO> static void swb_go(int nb,int ny,const hbf*X,const hbf*G,const hbf*W13,const hbf*W2,const float*gate,const int*perm,
+                                                  hbf*ap,hbf*dgu,float*part,const SwOff&so,int D,int F){
+    constexpr int ST=(RO?1:2)*SW_BM*(BK+8)+(RO?0:BK*(2*SW_BN+8))+SW_BN*(BK+8), NB=SW_BM*(SW_BN+8)*(RO?2:3);
+    const int smb=(2*ST>NB?2*ST:NB)*2;
+    static int attr=0; if(!attr){ ck(cudaFuncSetAttribute(k_moe_bwd_fused<BK,MB,RO>,cudaFuncAttributeMaxDynamicSharedMemorySize,smb),"swb smem"); attr=1; }
+    k_moe_bwd_fused<BK,MB,RO><<<nb,256,smb>>>(X,G,W13,W2,gate,perm,ap,dgu,part,so,D,F,ny,g_swras); }
+/* gs: the layer's bf16 gu stash (S-2) -> r-only kernel, dgu written over gs; else the full recompute kernel */
+static void moe_bwd_fused(const hbf*X,const hbf*G,const hbf*W13,const hbf*W2,const float*gate,const int*perm,hbf*ap,hbf*dgu,hbf*gs,float*part,
                           float*d_gate,const int*off,int E,int D,int F,int KN){
     SwOff so; so.E=E; int nt=0, ny=(F+SW_BN-1)/SW_BN;
     for(int e=0;e<=E;e++) so.off[e]=off[e];
     for(int e=0;e<E;e++) nt+=(off[e+1]-off[e]+SW_BM-1)/SW_BM;
-    if(nt){ dim3 gr(nt,ny);
-        swb_go<32,1>(gr,X,G,W13,W2,gate,perm,ap,dgu,part,so,D,F); }   /* BK16 x 2 CTAs/SM measured slower (11-25) */
+    if(nt){ if(gs) swb_go<32,2,1>(nt*ny,ny,X,G,W13,W2,gate,perm,ap,gs,part,so,D,F);
+            else swb_go<32,1,0>(nt*ny,ny,X,G,W13,W2,gate,perm,ap,dgu,part,so,D,F); }   /* BK16 x 2 CTAs/SM measured slower (11-25) */
     KL(k_dgate_red,nblk(KN,TPB),TPB)(part,perm,d_gate,2*ny,KN); }
 static int swf_ok(int D,int F,int E){ return g_swf && CA_AMP && !(D%SW_BK) && !(F%8) && E<=256; }
 static void w13_swig(const hbf*X,const hbf*W,hbf*ap,hbf*gu,const int*off,int E,int D,int F){
-    SwOff so; so.E=E; int nt=0;
+    SwOff so; so.E=E; int nt=0, ny=(F+SW_BN-1)/SW_BN;
     for(int e=0;e<=E;e++) so.off[e]=off[e];
     for(int e=0;e<E;e++) nt+=(off[e+1]-off[e]+SW_BM-1)/SW_BM;
-    if(nt) KL(k_w13_swig,dim3(nt,(F+SW_BN-1)/SW_BN),256)(X,W,ap,gu,so,D,F); }
+    if(nt) KL(k_w13_swig,nt*ny,256)(X,W,ap,gu,so,D,F,ny,g_swras); }
 static int bfm_on(const GA*a,int f8,int sb){ return g_bfmoe && a->tr && !f8 && !moef8(2) && !sb && !g_fp16gemm && !(gC.D&1) && !(gC.F&1); }
+/* sparse layer l of a train arena (tr=1) takes the merged fused path: bfm_on + mrg_ok + moe_gperm + swf/swb */
+static int swst_ok(int l,int N){
+    int D=gC.D, F=gC.F, E=lyE(&gC,l), Km=g_topk<1?1:g_topk; if(Km>gC.n_exp) Km=gC.n_exp;
+    int K=(g_topkL[l]>0&&g_topkL[l]<Km)?g_topkL[l]:Km; if(K>E) K=E;
+    int sb=g_moe_sb&&!moef8(1)&&!moef8(2)&&!g_fp16gemm&&!(D&3)&&!(F&3);
+    return gC.n_exp>0&&lyT(&gC,l)&&g_moemrg&&K>1&&moe_np(N)==(size_t)N&&gC.L<=64&&g_gperm&&E<=256&&g_bfmoe&&!moef8(1)&&!moef8(2)
+        &&!sb&&!g_fp16gemm&&!(D&1)&&!(F&1)&&g_swb&&swf_ok(D,F,E); }
 /* gu = Xp W13 (bf16 [N,2F] in the gp slice), ap = swiglu(gu), yp = ap W2; wgu=0: gu is not needed afterwards */
 static void bfm_ffn(hbf*W,GA*a,const int*off,int N,int E,int D,int F,hbf*gu,hbf*yp,int wgu=1){
     size_t DF=(size_t)D*F, EDF=(size_t)E*DF; hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap;
@@ -4367,11 +4416,13 @@ __global__ void k_moe_dgate_bfm(const float*dout,const hbf*yp,const int*perm,con
 /* merged: ga_new sized the bf16 scratch for K*N rows (a->mrgK); no capacity padding. Without the stash
  * gu/yp live in the shared gp/yp and backward recomputes them */
 static int mrg_ok(const GA*a,int N,int K){ return g_moemrg && K>1 && a->mrgK>=K && a->Np==(size_t)N && gC.L<=64; }
+/* S-2: layer l's bf16 gu stash, when this step takes the fused path (fwd and bwd test the same globals) */
+static hbf* mrg_gs(const GA*a,int l,int D,int F,int E){ return a->guS&&a->guS[l]&&!a->gpS&&g_swb&&swf_ok(D,F,E)?(hbf*)a->guS[l]:NULL; }
 static void bfm_fwd_mrg(const float*P,const Off*rd,GA*a,int l,int N,int E,int K,float*out,float*gp0,float*yp0){
     int D=gC.D,F=gC.F,KN=K*N,rb=RB4(D/2); const int*off=g_moff+(size_t)l*(gC.n_exp+1);
-    hbf *W=bfm_w(l,P+rd->w1[l],P+rd->w3[l],P+rd->w2[l],(size_t)E*D*F,F);
+    hbf *W=bfm_w(l,P+rd->w1[l],P+rd->w3[l],P+rd->w2[l],(size_t)E*D*F,F), *gs=mrg_gs(a,l,D,F,E);
     KL(k_gather_bfm,KN,rb)(a->f_norm[l],a->perm[l],(hbf*)a->Xp,D,N);
-    bfm_ffn(W,a,off,KN,E,D,F,(hbf*)gp0,(hbf*)yp0,a->gpS!=NULL);
+    bfm_ffn(W,a,off,KN,E,D,F,gs?gs:(hbf*)gp0,(hbf*)yp0,a->gpS||gs);
     KL(k_combine_bf,N,rb)((hbf*)yp0,minv_l(a,l,N),a->gate[l],out,N,K,D);
     if(g_prof>1) kchk("fm scatter",l);
 }
@@ -4409,11 +4460,13 @@ static void bfm_bwd_mrg(const float*P,float*G,const Off*og,GA*a,int l,int N,int 
     int D=gC.D,F=gC.F,KN=K*N,rb=RB4(D/2); size_t DF=(size_t)D*F, EDF=(size_t)E*DF, st=3*EDF;
     const int*off=g_moff+(size_t)l*(gC.n_exp+1), *inv=minv_l(a,l,N);
     hbf *W=g_bfm[bfm_slot(l)], *T13=bf_slot(&g_bfT,&g_bfTc,st), *T2=T13+2*EDF;
-    hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap, *dyp=(hbf*)a->dyp, *dap=(hbf*)a->dap, *dXp=(hbf*)a->dXp, *gu=(hbf*)gp0, *yp=(hbf*)yp0, *dgu=gu;
+    hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap, *dyp=(hbf*)a->dyp, *dap=(hbf*)a->dap, *dXp=(hbf*)a->dXp, *gu=(hbf*)gp0, *yp=(hbf*)yp0, *dgu=gu,
+        *gs=mrg_gs(a,l,D,F,E);
     if(!a->gpS&&g_swb&&swf_ok(D,F,E)){   /* L5b: dXp holds dO until the dgrad GEMM, dap the d_gate partials */
         float*part=ga_lz(&a->dap,&a->dapB,(size_t)KN*2*((F+SW_BN-1)/SW_BN)*4);   /* d_gate partials only */
         KL(k_gather3_bfm,KN,rb)(a->f_norm[l],a->dout,a->perm[l],a->gate[l],Xp,dXp,dyp,D,N);
-        moe_bwd_fused(Xp,dXp,W,W+2*EDF,a->gate[l],a->perm[l],ap,dgu,part,a->d_gate,off,E,D,F,KN);
+        if(gs) dgu=gs;   /* S-2: r-only kernel, dgu overwrites the stash */
+        moe_bwd_fused(Xp,dXp,W,W+2*EDF,a->gate[l],a->perm[l],ap,dgu,gs,part,a->d_gate,off,E,D,F,KN);
         if(g_prof>1) kchk("bm gather+dgate",l);
     } else {
     dap=(hbf*)ga_lz(&a->dap,&a->dapB,(size_t)KN*F*2);
@@ -4442,6 +4495,7 @@ static void bfm_fwd_mrg(const float*,const Off*,GA*,int,int,int,int,float*,float
 static void bfm_bwd_mrg(const float*,float*,const Off*,GA*,int,int,int,int,float*,float*){}
 static int g_bffn=0, g_bfmoe=0; static long g_fwd_id=0;
 static int bfm_on(const GA*,int,int){ return 0; }
+static int swst_ok(int,int){ return 0; }
 static void bfm_fwd(const float*,const Off*,GA*,int,int,int,int,int,float*,float*,float*,float*){}
 static void bfm_bwd(const float*,float*,const Off*,GA*,int,int,int,int,int,float*,float*,float*){}
 #endif
@@ -7395,6 +7449,7 @@ static const EnvReg g_envreg[]={
  {"CUDALM_FA32","1","perf","FA2 mma attention kernels for head dim 32 too (else wmma TC kernels)",0},
  {"CUDALM_SWB","1","perf","MoE merged no-stash backward as one fused kernel (needs CUDALM_SWF); 0 = recompute + cuBLAS",0},
  {"CUDALM_SWF","1","perf","MoE bf16 experts: SwiGLU fused into the W13 GEMM (own mma kernel); 0 = cuBLAS + separate SwiGLU",0},
+ {"CUDALM_SW_RASTER","1","perf","fused MoE kernels: all column tiles of a row tile back to back (X/dO shared in L2); 0 = old row-tile-fastest order",0},
  {"CUDALM_MUON_BF16","1","perf","Muon Newton-Schulz on bf16 operands (fp32 accumulate); 0 = fp32/TF32",0},
  {"CUDALM_QLM","0","qlm","integer weights + int AdamW (was default before 2026-10-24)",0},
  {"QLM_BITS","4","qlm","weight bits",0},
@@ -7456,7 +7511,8 @@ static const EnvReg g_envreg[]={
  {"CUDALM_DKV_TC","1","perf","tensor-core dKV",0},
  {"CUDALM_DQ_TC","1","perf","tensor-core dQ",0},
  {"CUDALM_FWD_TC","1","perf","tensor-core attention fwd",0},
- {"CUDALM_MOE_STASH","1","perf","stash expert fwd activations",0},
+ {"CUDALM_MOE_STASH","1","perf","stash expert fwd activations: bf16 gate/up per layer + r-only backward on the merged fused path (as many layers as fit), else the full fp32 stash if it fits; 0 = recompute",0},
+ {"CUDALM_MOE_STASH_L","","perf","cap on the number of MoE layers with a bf16 gate/up stash (last layers first; empty = as many as fit)",0},
  {"CUDALM_GA_FULL","0","perf","1 = old activation arena: dense-FFN scratch on MoE layers, all MoE scratch up front",0},
  {"CUDALM_MOE_GROUPED","7","perf","grouped MoE GEMM mask: 1 fwd, 2 dgrad, 4 wgrad",0},
  {"CUDALM_MOE_NTSER","0","perf","grouped-wgrad row cap",0},
@@ -8660,7 +8716,8 @@ static size_t ga_xbytes(int N,int train){
         int f8f=moef8(1), f8b=moef8(2), sb=g_moe_sb&&!f8f&&!f8b&&!g_fp16gemm&&!(D&3)&&!(F&3);
         int bf=g_bfmoe&&!f8f&&!f8b&&!sb&&!g_fp16gemm&&!(D&1)&&!(F&1), t1=g_topk<=1&&(g_t1old||g_route_mode);
         int Km=g_topk<1?1:g_topk; if(Km>gC.n_exp) Km=gC.n_exp;
-        size_t Np=moe_np(N), NFm=Np*F, Fp=(F+15)&~15, Em=0, dap=0, dgp=0, dup=0, bt=0, mv=0, wb=0; int pool=0;
+        size_t Np=moe_np(N), NFm=Np*F, Fp=(F+15)&~15, Em=0, dap=0, dgp=0, dup=0, bt=0, mv=0, wb=0; int pool=0, old=0;
+        if(train) swst_S(N,&old);                                             /* old fp32-sized full stash */
         b+=2*(size_t)MG_RING*3*MG_MAXP*sizeof(void*);
         for(int l=0;l<L;l++){ if(!lyT(&gC,l)) continue;
             size_t E=lyE(&gC,l), K=(g_topkL[l]>0&&g_topkL[l]<Km)?g_topkL[l]:Km, ew=3*E*D*F*2; if(K>E) K=E; if(E>Em) Em=E;
@@ -8670,12 +8727,12 @@ static size_t ga_xbytes(int N,int train){
             if(g_moemrg&&K>1&&Np==(size_t)N&&L<=64&&g_gperm&&E<=256){
                 size_t need=K*NFm*2;
 #ifndef CUDALM_CPU
-                if(!g_moe_stash&&g_swb&&swf_ok(D,F,(int)E)) need=K*N*2*(size_t)((F+SW_BN-1)/SW_BN)*4;
+                if(!old&&g_swb&&swf_ok(D,F,(int)E)) need=K*N*2*(size_t)((F+SW_BN-1)/SW_BN)*4;
 #endif
                 dap=dap>need?dap:need; bt=bt>ew?bt:ew; mv=(size_t)L*Km*N*4;
             } else { dap=dap>NFm*2?dap:NFm*2; dgp=NFm*4; bt=bt>K*ew?bt:K*ew; }
         }
-        if(train&&!ga_full()) b+=dap+dgp+dup+(!g_moe_stash&&!(g_moemrg&&Km>1)?NFm*4:0);   /* + lazy up */
+        if(train&&!ga_full()) b+=dap+dgp+dup+(!old&&!(g_moemrg&&Km>1)?NFm*4:0);   /* + lazy up */
         b+=wb+bt+mv;
         if(f8f||f8b) b+=ND+(size_t)N*Fp;
         if(f8f) b+=Em*D*(2*F+Fp);
@@ -8725,6 +8782,14 @@ static void moe_stash_decide(const Cfg*c,size_t np,int N){
     { const char*r=getenv("CUDALM_VRAM_RESERVE_MB"); if(r){ long v=atol(r); if(v>=0) resv=(size_t)v*1000000; } }
     if(resv < tt/8) resv = tt/8;
     size_t state=opt_state_bytes(np), avail=(fr>state+resv)?(fr-state-resv):(size_t)256e6;
+    int M=swst_n(N);
+    if(M){   /* S-2: bf16 gu stash per layer, as many of the last eligible layers as fit next to the stash-free arena */
+        size_t K=g_topk<1?1:g_topk; if(K>(size_t)c->n_exp) K=c->n_exp;
+        size_t pr=K*N*(size_t)c->F*4; g_moe_stash=0; size_t base=ga_bytes(N,1); g_moe_stash=1;
+        int S=avail>base?(int)((avail-base)/pr<(size_t)M?(avail-base)/pr:M):0; if(g_stash_cap>=0&&S>g_stash_cap) S=g_stash_cap;
+        g_stash_L=S;
+        printf("[cudalm] MoE stash: %d of %d layers, %.2f GB bf16 gate/up (r-only backward)\n",S,M,S*pr/1e9);
+        return; }
     size_t want=ga_bytes(N,1);
     if(want>avail){
         g_moe_stash=0;
@@ -11555,11 +11620,14 @@ static void cmd_selftest(void){
       ok &= check("moe bwd dW2",   relerr(gG+mo.w2[0],rG+mo.w2[0],(size_t)E*F*D),2e-3f);
       ok &= check("moe bwd dWr",   relerr(gG+mo.wr[0],rG+mo.wr[0],(size_t)D*E),2e-3f);
 #ifndef CUDALM_CPU
-      /* S3b: top-K BF16 grouped experts vs the fp32 path; stash on/off x merged/per-pass */
-      for(int tk=2;tk<=3&&tk<=E;tk++){ int tk1=g_topk, st0=g_moe_stash; float mu=g_mbias_u; g_topk=tk; g_mbias_u=0;
-        size_t no=(size_t)N*D, nr=2*no+np; float*res[7]; int mg0=g_moemrg, sw0=g_swf, sb0=g_swb; char nm[64];
-        for(int r=0;r<7;r++){ g_moe_stash=r!=2&&r!=4&&r!=6; g_moemrg=r==3||r==4?0:mg0; g_swf=r==5?0:sw0; g_swb=r==6?0:sb0;
+      /* S3b: top-K BF16 grouped experts vs the fp32 path; stash on/off x merged/per-pass. Merged fused (SWF+SWB):
+       * the stash is the bf16 gu one (r-only backward, r1); the old full stash only off that path (r3, r5, r7) */
+      auto nbits=[](const float*a,const float*b,size_t n)->float{ size_t c=0; for(size_t i=0;i<n;i++) c+=memcmp(a+i,b+i,4)!=0; return (float)c; };
+      for(int tk=2;tk<=3&&tk<=E;tk++){ int tk1=g_topk, st0=g_moe_stash, sl0=g_stash_L; float mu=g_mbias_u; g_topk=tk; g_mbias_u=0; g_stash_L=-1;
+        size_t no=(size_t)N*D, nr=2*no+np; float*res[8]; int mg0=g_moemrg, sw0=g_swf, sb0=g_swb; char nm[64];
+        for(int r=0;r<8;r++){ g_moe_stash=r!=2&&r!=4&&r!=6; g_moemrg=r==3||r==4?0:mg0; g_swf=r==5?0:sw0; g_swb=r>=6?0:sb0;
           GA*gb=ga_new(N,1); gb->tr=r>0; g_fwd_id++;
+          if(r==1){ snprintf(nm,64,"moe top%d gu stash engaged",tk); ok &= check(nm,gb->guS&&gb->guS[0]&&!gb->gpS?0.f:1.f,0.f); }
           cudaMemcpy(gb->f_norm[0],fn,no*4,cudaMemcpyHostToDevice); cudaMemcpy(gb->f_in[0],fi,no*4,cudaMemcpyHostToDevice);
           cudaMemcpy(gb->dout,dO,no*4,cudaMemcpyHostToDevice); ck(cudaMemset(Gd,0,np*4),"moe bf G");
           moe_forward(Pd,&mo,gb,0,outd,N); moe_backward(Pd,Gd,&mo,gb,0,N); ck(cudaDeviceSynchronize(),"moe bf");
@@ -11573,7 +11641,8 @@ static void cmd_selftest(void){
         CHK("dW1 vs fp32",   relerr(g1+mo.w1[0],g0+mo.w1[0],nw),3e-2f);
         CHK("dW3 vs fp32",   relerr(g1+mo.w3[0],g0+mo.w3[0],nw),3e-2f);
         CHK("dW2 vs fp32",   relerr(g1+mo.w2[0],g0+mo.w2[0],nw),3e-2f);
-        CHK("merged no-stash == stash",relerr(res[6],res[1],nr),1e-3f);
+        CHK("merged no-stash == stash",relerr(res[6],res[7],nr),1e-3f);
+        CHK("gu stash == fused (bits)",nbits(res[1],res[2],nr),0.f);
         CHK("fused bwd vs recompute",relerr(res[2],res[6],nr),1e-2f);
         CHK("fused bwd dW1 vs fp32",relerr(res[2]+2*no+mo.w1[0],g0+mo.w1[0],nw),3e-2f);
         CHK("fused bwd dW2 vs fp32",relerr(res[2]+2*no+mo.w2[0],g0+mo.w2[0],nw),3e-2f);
@@ -11582,8 +11651,35 @@ static void cmd_selftest(void){
         CHK("merged vs per-pass",relerr(res[1],res[3],nr),1e-2f);
         CHK("fused SwiGLU vs cuBLAS",relerr(res[1],res[5],nr),1e-2f);
 #undef CHK
-        g_moemrg=mg0; g_swf=sw0; g_swb=sb0; for(int r=0;r<7;r++) free(res[r]);
-        g_topk=tk1; g_moe_stash=st0; g_mbias_u=mu; }
+        g_moemrg=mg0; g_swf=sw0; g_swb=sb0; for(int r=0;r<8;r++) free(res[r]);
+        g_topk=tk1; g_moe_stash=st0; g_stash_L=sl0; g_mbias_u=mu; }
+      /* S-1/S-2 on a multi-tile shape (ny=4, F%64!=0, experts > SW_BM rows): gu stash + r-only backward and either
+       * raster order are bit-identical to the fused no-stash kernel (out, dfnorm, all grads) */
+      { Cfg m2=m; m2.D=64; m2.F=200; cfg_derive(&m2); Cfg gc0=gC; gC=m2; Off o2; calc_offsets(&m2,&o2);
+        size_t n2=param_count(&m2); int N2=512; size_t no=(size_t)N2*m2.D, nr=2*no+n2; char nm[80];
+        float *h2=(float*)malloc((n2+3*no)*4); for(size_t i=0;i<n2+3*no;i++) h2[i]=(i<n2?0.1f:1.f)*rnd_normal();
+        float *P2=(float*)dmalloc(n2*4), *G2=(float*)dmalloc(n2*4), *O2=(float*)dmalloc(no*4); cudaMemcpy(P2,h2,n2*4,cudaMemcpyHostToDevice);
+        int ras0=g_swras, st0=g_moe_stash, tk1=g_topk, sl0=g_stash_L; float mu=g_mbias_u; g_mbias_u=0; g_stash_L=-1;
+        for(int tk=2;tk<=3;tk++){ float*res[5]; g_topk=tk;
+          for(int r=0;r<5;r++){ g_moe_stash=r==1||r==3; g_swras=r<3;   /* r0 fp32 | r1 stash | r2 fused | r3,r4 = r1,r2 raster off */
+            GA*gb=ga_new(N2,1); gb->tr=r>0; g_fwd_id++;
+            cudaMemcpy(gb->f_norm[0],h2+n2,no*4,cudaMemcpyHostToDevice); cudaMemcpy(gb->f_in[0],h2+n2+no,no*4,cudaMemcpyHostToDevice);
+            cudaMemcpy(gb->dout,h2+n2+2*no,no*4,cudaMemcpyHostToDevice); ck(cudaMemset(G2,0,n2*4),"moe mt G");
+            moe_forward(P2,&o2,gb,0,O2,N2); moe_backward(P2,G2,&o2,gb,0,N2); ck(cudaDeviceSynchronize(),"moe mt");
+            if(r==1){ int mx=0; for(int e=0;e<m2.n_exp;e++){ int c=g_moff[e+1]-g_moff[e]; mx=c>mx?c:mx; }
+              snprintf(nm,80,"moe mt top%d stash on, max rows %d",tk,mx); ok &= check(nm,gb->guS&&gb->guS[0]&&g_mrgL[0]&&mx>SW_BM?0.f:1.f,0.f); }
+            res[r]=(float*)malloc(nr*4);
+            cudaMemcpy(res[r],O2,no*4,cudaMemcpyDeviceToHost); cudaMemcpy(res[r]+no,gb->dfnorm,no*4,cudaMemcpyDeviceToHost);
+            cudaMemcpy(res[r]+2*no,G2,n2*4,cudaMemcpyDeviceToHost); }
+#define CHK(t,v,tol) { snprintf(nm,80,"moe mt top%d %s",tk,t); ok &= check(nm,v,tol); }
+          CHK("fused vs fp32",relerr(res[2],res[0],nr),3e-2f);
+          CHK("gu stash == fused (bits)",nbits(res[1],res[2],nr),0.f);
+          CHK("raster off == on, stash (bits)",nbits(res[3],res[1],nr),0.f);
+          CHK("raster off == on, fused (bits)",nbits(res[4],res[2],nr),0.f);
+#undef CHK
+          for(int r=0;r<5;r++) free(res[r]); }
+        g_swras=ras0; g_moe_stash=st0; g_topk=tk1; g_stash_L=sl0; g_mbias_u=mu; gC=gc0;
+        cudaFree(P2); cudaFree(G2); cudaFree(O2); free(h2); }
       /* O1: GPU counting-sort permutation == the host build, per pass and merged (with inverse) */
       { const int Nn=5000,Ee=7,Kk=2,KN=Kk*Nn,NC=(KN+GP_T-1)/GP_T; int *ha=(int*)malloc(KN*4),*hp=(int*)malloc(KN*4),*hr=(int*)malloc(KN*4),*hi=(int*)malloc(KN*4);
         uint64_t sd=77; for(int i=0;i<KN;i++){ uint64_t x=pm_mix(&sd); ha[i]=(int)(x%3?x%2:x%Ee); }
@@ -11933,6 +12029,7 @@ int main(int argc,char**argv){
       const char*fa_=getenv("CUDALM_FA"); if(fa_) g_fa=(atoi(fa_)!=0);
       const char*ft=getenv("CUDALM_FWD_TC"); if(ft) g_fwd_tc=(atoi(ft)!=0);
       const char*ms=getenv("CUDALM_MOE_STASH"); if(ms) g_moe_stash=(atoi(ms)!=0);
+      ms=getenv("CUDALM_MOE_STASH_L"); if(ms&&*ms) g_stash_L=g_stash_cap=atoi(ms)<0?0:atoi(ms);
     { const char*mgs=getenv("CUDALM_MOE_GROUPED"); if(mgs) g_moe_grp=atoi(mgs); }
     { const char*e=getenv("CUDALM_MOE_NTSER"); if(e) g_moe_ntser=atoi(e); }
     { const char*e=getenv("CUDALM_MOE_NOFP8"); if(e) g_moe_nof8=atoi(e); }
@@ -11994,6 +12091,7 @@ int main(int argc,char**argv){
 #ifndef CUDALM_CPU
       g_mubf=env_i("CUDALM_MUON_BF16",g_mubf);   /* CPU build: fp32 NS only (bf16 NS is a stub) */
       g_swf=env_i("CUDALM_SWF",g_swf); g_swb=env_i("CUDALM_SWB",g_swb); g_fa32=env_i("CUDALM_FA32",g_fa32);
+      g_swras=env_i("CUDALM_SW_RASTER",g_swras);
 #endif
       }
 #ifdef _WIN32
