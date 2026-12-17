@@ -12,9 +12,26 @@ typedef void *RmPC;
 static HRESULT (WINAPI *rm_pc_new)(COORD, HANDLE, HANDLE, DWORD, RmPC *);
 static HRESULT (WINAPI *rm_pc_size)(RmPC, COORD);
 static void (WINAPI *rm_pc_close)(RmPC);
-typedef struct Rs { char name[33]; RmPC pc; HANDLE in_w, out_r, proc, rd; DWORD pid, code; CRITICAL_SECTION cs; SK cli;
+typedef struct Rs { char name[33], exe[64]; RmPC pc; HANDLE in_w, out_r, proc, rd; DWORD pid, code; CRITICAL_SECTION cs; SK cli;
     int cols, rows, alive; time_t t0; struct Rs *next; } Rs;
-static Rs *g_rm_sess; static CRITICAL_SECTION g_rm_cs; static char g_rm_key[256]; static size_t g_rm_kn;
+static Rs *g_rm_sess; static CRITICAL_SECTION g_rm_cs; static char g_rm_key[256]; static size_t g_rm_kn; static char g_rm_exe[1024];
+
+/* build order of a cudalm<NN><x>.exe name (cudalm23a.exe > cudalm22z.exe); 0 for anything else (cudalm22z_86.exe, cudalm_cpu.exe) */
+static int rm_ver(const char *f) {
+    return strlen(f) == 13 && !_strnicmp(f, "cudalm", 6) && isdigit((unsigned char)f[6]) && isdigit((unsigned char)f[7]) &&
+           isalpha((unsigned char)f[8]) && !_stricmp(f + 9, ".exe") ? ((f[6] - '0') * 10 + f[7] - '0') * 26 + tolower(f[8]) - 'a' + 1 : 0;
+}
+/* the exe a new session runs: --exe if given, else the newest cudalm<NN><x>.exe next to the server (22v+: older builds lack the
+ * pseudo-console stdio fix), else the server itself. So a new build is picked up by the next session without a server restart. */
+static void rm_pick(char *out, size_t n) {
+    char pat[1100]; WIN32_FIND_DATAA fd; int best = 594 - 1;   /* 594 = 22v */
+    if (*g_rm_exe) { snprintf(out, n, "%s", g_rm_exe); return; }
+    GetModuleFileNameA(NULL, out, (DWORD)n);
+    snprintf(pat, sizeof pat, "%s\\cudalm*.exe", exe_dir());
+    HANDLE h = FindFirstFileA(pat, &fd); if (h == INVALID_HANDLE_VALUE) return;
+    do { int v = rm_ver(fd.cFileName); if (v > best) { best = v; snprintf(out, n, "%s\\%s", exe_dir(), fd.cFileName); } } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
 
 static int rm_rand(unsigned char *p, ULONG n) {
     HMODULE h = LoadLibraryA("advapi32.dll"); BOOLEAN (WINAPI *rg)(void *, ULONG) = NULL;
@@ -95,7 +112,7 @@ static Rs *rs_new(const char *name, int cols, int rows, char *err, size_t en) { 
     si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(as);
     InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &as);
     UpdateProcThreadAttribute(si.lpAttributeList, 0, 0x00020016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */, pc, sizeof pc, NULL, NULL);
-    char self[1024], cmd[1100]; GetModuleFileNameA(NULL, self, sizeof self); snprintf(cmd, sizeof cmd, "\"%s\"", self);
+    char exe[1024], cmd[1100]; rm_pick(exe, sizeof exe); snprintf(cmd, sizeof cmd, "\"%s\"", exe);
     SetEnvironmentVariableA("CUDALM_REMOTE_CHILD", "1");                    /* only rs_new spawns, under g_rm_cs */
     PROCESS_INFORMATION pi; BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, exe_dir(), &si.StartupInfo, &pi);
     SetEnvironmentVariableA("CUDALM_REMOTE_CHILD", NULL);
@@ -103,6 +120,7 @@ static Rs *rs_new(const char *name, int cols, int rows, char *err, size_t en) { 
     if (!ok) { snprintf(err, en, "CreateProcess failed (%lu)", GetLastError()); rm_pc_close(pc); CloseHandle(iw); CloseHandle(orr); return NULL; }
     CloseHandle(pi.hThread);
     Rs *s = (Rs *)calloc(1, sizeof *s);
+    const char *eb = strrchr(exe, '\\'); snprintf(s->exe, sizeof s->exe, "%s", eb ? eb + 1 : exe);
     snprintf(s->name, sizeof s->name, "%s", name); s->pc = pc; s->in_w = iw; s->out_r = orr; s->proc = pi.hProcess; s->pid = pi.dwProcessId;
     s->cli = NET_BAD; s->cols = cols; s->rows = rows; s->alive = 1; s->t0 = time(NULL); InitializeCriticalSection(&s->cs);
     s->rd = CreateThread(NULL, 0, rs_reader, s, 0, NULL); CloseHandle(CreateThread(NULL, 0, rs_watch, s, 0, NULL));
@@ -128,10 +146,11 @@ static void rm_conn(void *u) {
             EnterCriticalSection(&g_rm_cs);
             for (Rs *s = g_rm_sess; s; s = s->next) if (s->alive) {
                 char ts[16]; strftime(ts, sizeof ts, "%m-%d %H:%M", localtime(&s->t0));
-                snprintf(ln, sizeof ln, "  %-16s pid %-6lu since %s (%.1f h)  %dx%d  %s\n", s->name, (unsigned long)s->pid, ts, difftime(now, s->t0) / 3600,
-                         s->cols, s->rows, s->cli != NET_BAD ? "attached" : "detached"); sb_str(&o, ln); k++; }
+                snprintf(ln, sizeof ln, "  %-16s pid %-6lu since %s (%.1f h)  %dx%d  %s  %s\n", s->name, (unsigned long)s->pid, ts, difftime(now, s->t0) / 3600,
+                         s->cols, s->rows, s->cli != NET_BAD ? "attached" : "detached", s->exe); sb_str(&o, ln); k++; }
             LeaveCriticalSection(&g_rm_cs);
             if (!k) sb_str(&o, "  (no sessions)\n");
+            { char ex[1024]; rm_pick(ex, sizeof ex); const char *b = strrchr(ex, '\\'); snprintf(ln, sizeof ln, "  new sessions run %s\n", b ? b + 1 : ex); sb_str(&o, ln); }
             rm_send(cs, RM_LIST, o.p, (uint32_t)o.n); free(o.p); goto out;
         }
         EnterCriticalSection(&g_rm_cs); Rs *s = rs_find(name); int fresh = 0;
@@ -149,7 +168,7 @@ static void rm_conn(void *u) {
         s->cli = cs;
         LeaveCriticalSection(&s->cs);
         rs_resize(s, cols, rows, !fresh);
-        rm_log("%s session '%s' (%dx%d, pid %lu)", fresh ? "started" : "attached to", name, cols, rows, (unsigned long)s->pid);
+        rm_log("%s session '%s' (%dx%d, pid %lu, %s)", fresh ? "started" : "attached to", name, cols, rows, (unsigned long)s->pid, s->exe);
         while (rm_frame(cs, &t, &p, &n, RM_MAXF)) {
             if (t == RM_IN) { EnterCriticalSection(&s->cs); DWORD w; if (s->alive) WriteFile(s->in_w, p, n, &w, NULL); LeaveCriticalSection(&s->cs); }
             else if (t == RM_SIZE && n >= 4) { int c = p[0] | p[1] << 8, r = p[2] | p[3] << 8;
@@ -168,11 +187,14 @@ static int cmd_remote(int argc, char **argv) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--port") && v) { port = atoi(v); i++; } else if (!strcmp(a, "--bind") && v) { bind = v; i++; }
         else if (!strcmp(a, "--key-file") && v) { kfa = v; i++; } else if (!strcmp(a, "--new-key")) newkey = 1;
+        else if (!strcmp(a, "--exe") && v) { if (strcmp(v, "self")) snprintf(g_rm_exe, sizeof g_rm_exe, "%s", v); else GetModuleFileNameA(NULL, g_rm_exe, sizeof g_rm_exe); i++; }
         else { fprintf(stderr,
-            "usage: cudalm remote [--port %d] [--bind 0.0.0.0|<ip>] [--key-file <f>]   serve the TUI to tools/cudalmrc clients\n"
+            "usage: cudalm remote [--port %d] [--bind 0.0.0.0|<ip>] [--key-file <f>] [--exe <path>|self]   serve the TUI to tools/cudalmrc clients\n"
             "       cudalm remote --new-key [--key-file <f>]   write a random key (default <cudalm folder>/remote.key) and exit\n"
             "  Copy the key file to the client machine (cudalmrc looks for ~/.cudalm/remote.key). Each client session runs its own\n"
-            "  TUI and survives disconnects; stopping this server closes them all (like closing their console windows).\n", RM_PORT);
+            "  TUI and survives disconnects; stopping this server closes them all (like closing their console windows).\n"
+            "  A new session runs the newest cudalm<NN><x>.exe in the server's folder (so new builds need no server restart);\n"
+            "  --exe pins one build, --exe self the server's own.\n", RM_PORT);
             return 1; }
     }
     if (kfa) snprintf(kf, sizeof kf, "%s", kfa); else snprintf(kf, sizeof kf, "%s" PSEP "remote.key", exe_dir());
@@ -193,10 +215,17 @@ static int cmd_remote(int argc, char **argv) {
     net_init(); InitializeCriticalSection(&g_rm_cs);
     fflush(stdout); fflush(stderr);       /* the CRT keeps its own copies: the server's own logging is unaffected */
     SetStdHandle(STD_INPUT_HANDLE, NULL); SetStdHandle(STD_OUTPUT_HANDLE, NULL); SetStdHandle(STD_ERROR_HANDLE, NULL);   /* else sessions inherit a redirected server's stdio */
-    SK ls = net_listen(bind, port);
-    if (ls == NET_BAD) { fprintf(stderr, "[remote] cannot listen on %s:%d\n", bind, port); return 1; }
+    unsigned q[4];
+    if (sscanf(bind, "%u.%u.%u.%u", q, q + 1, q + 2, q + 3) != 4 || port < 1 || port > 65535) { fprintf(stderr, "[remote] bad --bind %s / --port %d\n", bind, port); return 1; }
+    SK ls;   /* the port can be held for a while by another program's outgoing connection when the dynamic port range covers it */
+    for (int w = 0; (ls = net_listen(bind, port)) == NET_BAD; w++) {
+        if (!w) rm_log("cannot listen on %s:%d (in use?); retrying every 10 s", bind, port);
+        Sleep(10000);
+    }
     char fp[9]; rm_key_fp(g_rm_key, g_rm_kn, fp);
-    rm_log("listening on %s:%d | key %s (fingerprint %s) | stopping this server closes every session", bind, port, kf, fp);
+    char ex[1024]; rm_pick(ex, sizeof ex);
+    rm_log("listening on %s:%d | key %s (fingerprint %s) | %s %s | stopping this server closes every session", bind, port, kf, fp,
+           *g_rm_exe ? "sessions run" : "sessions run the newest build, now", ex);
     for (;;) { SK cs = net_accept(ls); if (cs == NET_BAD) { Sleep(100); continue; } nt_thread(rm_conn, (void *)(uintptr_t)cs); }
 }
 #else

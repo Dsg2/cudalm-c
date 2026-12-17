@@ -181,6 +181,11 @@ would. Clients authenticate with HMAC-SHA256 over a random challenge (the key ne
 traffic is not encrypted: use it on a trusted LAN or through an SSH tunnel (`--bind 127.0.0.1` on the server). The
 Windows firewall may ask to allow the new exe on first start.
 
+Each new session runs the newest `cudalm<NN><x>.exe` in the server's folder (by build name, e.g. `cudalm23b.exe` over
+`cudalm22z.exe`; arch-suffixed and CPU builds are skipped), so a new build is used by the next session without
+restarting the server; `cudalmrc -l` shows each session's exe and the one new sessions get. `--exe <path>` pins one
+build, `--exe self` the server's own.
+
 ### Scoring over HTTP (`serve` /logprob)
 
 `cudalm serve` also answers `POST /logprob`, so a served model can be run on any loglikelihood-style benchmark

@@ -2,6 +2,10 @@
 
 ## Unreleased - 2026-12-04
 
+- **`cudalm remote`: sessions run the newest build.** A new session starts the newest `cudalm<NN><x>.exe` next to the
+  server instead of the server's own exe, so a new build needs no server restart. `cudalmrc -l` lists each session's
+  exe and the one new sessions get; `--exe <path>|self` pins a build. If the port is taken (an outgoing connection
+  can hold it when the dynamic port range covers it), the server retries every 10 s instead of exiting.
 - **MoE training about 13-16% faster (bit-exact).** On a 200M top-3 MoE, 47.3k -> 53.6k tok/s; looped with
   `CUDALM_ACCUM`, 22.9k -> 26.6k.
   - The fused expert kernels walk all column tiles of one row tile back to back, so each input tile is read from L2
