@@ -2,6 +2,32 @@
 
 ## Unreleased - 2026-12-04
 
+- **Training VRAM: about 44% less on MoE models, same speed.** Train arenas no longer allocate dense-FFN scratch for
+  MoE layers (or MoE scratch for dense ones); MoE up/gradient buffers are allocated on first use and sized for the
+  expert path that actually runs, and several backward buffers share memory. A 16-layer MoE model at batch 15 drops
+  from 14.6 to 8.2 GB at the same tok/s and loss; looped with `CUDALM_ACCUM=3`, from 10.4 to 6.6 GB. The VRAM estimate
+  behind the automatic batch now matches what is allocated (optimizer and Muon scratch, n-gram/engram, side buffers),
+  so a model without a pinned `CUDALM_BATCH` may get a larger batch and the MoE stash may switch on for smaller
+  models. `CUDALM_GA_FULL=1` restores the old buffer sizes.
+- **Fix: per-layer top-k with the merged MoE path.** With `CUDALM_TOPK_L` giving layers different k, one layer's
+  inverse permutation overlapped the next layer's. Each layer now has its own slice; merged and unmerged training
+  agree again.
+- **Fix: `CUDALM_ACCUM` and the router z-loss.** The z-loss was not divided by the number of micro-batches, so with
+  k micro-batches it was k times too strong. The status file's `tokens_per_iter` now counts all micro-batches.
+- **MoE async-copy hazards fixed.** Grouped-GEMM pointer-ring slots and aux slots wait on a per-slot event before
+  reuse, the pinned permutation buffer is reallocated when its size changes, and out-of-range expert ids are
+  skipped by the scatter.
+- **Safer resume.** On a model past iter 0, a missing or short `.ng` / `.t1` / `.x1` sidecar, or an optimizer or
+  Muon state file of the wrong size, now stops training instead of silently restarting that state from init
+  (`CUDALM_SIDECAR_RESET=1` / `CUDALM_OPT_PARTIAL=1` allow it). `<model>.bin.run` records batch, accum and the
+  sampler offset, so resuming a stage with another batch continues the data order where it stopped; a stage started
+  by an older build takes its batch from `<model>.bin.status.json`, and when neither says, training asks for
+  `CUDALM_BATCH` or `CUDALM_RESUME_ANY=1`. A refused run leaves `<model>.bin.env` untouched. CUDA errors are checked
+  every step.
+- Smaller fixes: `avg` and `ngfold` apply the input model's config (they read the output's), `lmeval-vs` applies
+  neither model's; the lmeval batch is at least 1; the FP8 selftest asserts its error bounds and selftest uses fixed
+  inputs (the engram gradient check was flaky); model headers with more than 64 layers are rejected; the fp32
+  Newton-Schulz scratch is only allocated without bf16 Muon momentum; CPU builds at `-O1` link.
 - **`grow` / `quantize` output names work like input names.** A bare name (no folder, no `.bin`) is saved as
   `models\<name>.bin` with its sidecars; before, it was written as an extension-less file in the working folder
   (`.env` / `.opt.*` sidecars instead of `.bin.env` / `.bin.opt.*`), where nothing found it. A path or a name

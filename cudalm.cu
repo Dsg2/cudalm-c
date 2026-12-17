@@ -373,8 +373,6 @@ static bf16 h_f2bf(float f){
     return (bf16)(r>>16);
 }
 static float h_bf2f(bf16 h){ unsigned int x=(unsigned int)h<<16; float f; memcpy(&f,&x,4); return f; }
-/* P + G (fp32) + m + v (bf16) */
-static size_t opt_state_bytes(size_t np){ return np*(4+4+2+2) + (g_muon?np*4:0); }
 
 static uint8_t* read_file(const char*path,size_t*len){ FILE*f=fopen(path,"rb"); if(!f)return NULL;
     lm_fseek64(f,0,SEEK_END); long long s=lm_ftell64(f); lm_fseek64(f,0,SEEK_SET);
@@ -449,6 +447,7 @@ static int hdr_ints(const char*m,int*v){ if(!memcmp(m,"TLM7",4)){*v=7;return 14+
 static void cfg_from_hdr(Cfg*c,const int*h,int ver){
     memset(c,0,sizeof *c);   /* lp/lb/lmap (CUDALM_LOOP) are not in the header: stack garbage made info/load alias layers */
     c->V=h[0];c->D=h[1];c->L=h[2];c->H=h[3];c->KV=h[4];c->F=h[5];c->T=h[6];c->eot=h[7];
+    if(c->L<1||c->L>64){ fprintf(stderr,"[load] model header has %d layers: supported range is 1..64\n",c->L); exit(1); }   /* per-layer tables are [64] */
     c->tmpl=ver>=2?h[8]:0; c->n_mtp=ver>=3?h[9]:0; c->n_exp=ver>=4?h[10]:0;
     c->win=ver>=5?h[11]:0; c->full_every=ver>=5?h[12]:0;
     c->pool=ver>=6?h[13]:0; c->rope_base=10000.0f; c->mod=ver>=7;
@@ -617,12 +616,23 @@ static void opt_save_dev(const char*path,int it,const bf16*Md,const bf16*Vd,size
     int ok=fwrite("TOP2",1,4,f)==4&&fwrite(&it,4,1,f)==1&&d2h_write(f,Md,n*2)&&d2h_write(f,Vd,n*2);
     if(!ok){ save_abort(f,tmp); fprintf(stderr,"optimizer save FAILED for %s (previous kept)\n",path); return; }
     if(!save_commit(f,tmp,path)) fprintf(stderr,"optimizer save FAILED for %s (previous kept)\n",path); }
-static int opt_load(const char*path,bf16*M,bf16*V,size_t n){
+static long long f_rest(FILE*f){ long long c=lm_ftell64(f); lm_fseek64(f,0,SEEK_END); long long e=lm_ftell64(f); lm_fseek64(f,c,SEEK_SET); return e-c; }
+/* a present .opt must match the model exactly (or be a looped model that grew its per-pass norms):
+ * anything else would misalign the moments or silently restart. CUDALM_OPT_PARTIAL=1 = old lenient load */
+static void opt_refuse(const char*path,const char*why){
+    if(env_i("CUDALM_OPT_PARTIAL",0)){ fprintf(stderr,"[opt] %s: %s - loading anyway (CUDALM_OPT_PARTIAL=1)\n",path,why); return; }
+    fprintf(stderr,"[opt] %s: %s - refusing to resume with it.\n"
+                   "  Restore the matching optimizer state, remove it if the model was rebuilt (e.g. grown) and starts at iter 0,\n"
+                   "  or set CUDALM_OPT_PARTIAL=1 to load it as before.\n",path,why); exit(1); }
+static int opt_load(const char*path,bf16*M,bf16*V,size_t n,size_t xn){   /* xn: looped-growth allowance (loop_xn) */
     FILE*f=fopen(path,"rb"); if(!f)return 0; char m[4]; int it=0;
-    if(fread(m,1,4,f)!=4){fclose(f);return 0;}
+    if(fread(m,1,4,f)!=4){fclose(f);opt_refuse(path,"short header");return 0;}
     int v2=!memcmp(m,"TOP2",4), v1=!memcmp(m,"TOPT",4);
-    if(!v2&&!v1){fclose(f);return 0;}
-    if(fread(&it,4,1,f)!=1){fclose(f);return 0;}
+    if(!v2&&!v1){fclose(f);opt_refuse(path,"not an optimizer state file");return 0;}
+    if(fread(&it,4,1,f)!=1){fclose(f);opt_refuse(path,"short header");return 0;}
+    { long long r=f_rest(f), w=v2?4:8; char why[200];
+      if(r!=w*(long long)n&&!(v2&&xn&&r==w*(long long)(n-xn))){
+          snprintf(why,sizeof why,"payload holds %.1f params, the model has %zu",(double)r/w,n); opt_refuse(path,why); } }
     if(v2){ size_t n0=n; long long c0=lm_ftell64(f); lm_fseek64(f,0,SEEK_END); long long e=lm_ftell64(f); lm_fseek64(f,c0,SEEK_SET);
         if(e>c0&&(size_t)((e-c0)/4)<n) n0=(size_t)((e-c0)/4);   /* a looped model grew per-pass norms: their moments stay 0 */
         if(fread(M,2,n0,f)!=n0||fread(V,2,n0,f)!=n0){fclose(f);return 0;} fclose(f);
@@ -3270,8 +3280,9 @@ typedef struct { int n; cublasOperation_t ta[MG_MAXP],tb[MG_MAXP];
     float al[MG_MAXP],be[MG_MAXP]; const float*A[MG_MAXP],*B[MG_MAXP]; float*C[MG_MAXP]; } MGq;
 static MGq mgq[3];   /* 0 beta=0, 1 beta=1 dgrad (after 0), 2 NT wgrad */
 /* pointer arrays must live on the device; a pinned ring lets the upload stay
- * async. Every forward pass syncs in moe_perm_all, far inside MG_RING runs. */
-static void **mg_h=0,**mg_d=0; static int mg_slot=0;
+ * async. Each slot's event marks its upload done; reuse waits on it (a no-op
+ * unless the GPU lags a full ring). Only the 3*n used pointers are uploaded. */
+static void **mg_h=0,**mg_d=0; static int mg_slot=0; static cudaEvent_t mg_ev[MG_RING];
 static void mg_push(int q,cublasOperation_t ta,cublasOperation_t tb,int m,int n,int k,
                     const float*A,int lda,const float*B,int ldb,float beta,float*C,int ldc){
     MGq*g=&mgq[q]; int i=g->n++;
@@ -3282,14 +3293,16 @@ static void mg_push(int q,cublasOperation_t ta,cublasOperation_t tb,int m,int n,
 static void mg_run(MGq*g){
     if(!g->n) return;
     if(!mg_h){ ck(cudaHostAlloc((void**)&mg_h,(size_t)MG_RING*3*MG_MAXP*sizeof(void*),0),"mg host");
-               ck(cudaMalloc((void**)&mg_d,(size_t)MG_RING*3*MG_MAXP*sizeof(void*)),"mg dev"); }
-    size_t s=(size_t)mg_slot*3*MG_MAXP; mg_slot=(mg_slot+1)%MG_RING;
+               ck(cudaMalloc((void**)&mg_d,(size_t)MG_RING*3*MG_MAXP*sizeof(void*)),"mg dev");
+               for(int i=0;i<MG_RING;i++) ck(cudaEventCreateWithFlags(&mg_ev[i],cudaEventDisableTiming),"mg ev"); }
+    int sl=mg_slot; size_t s=(size_t)sl*3*MG_MAXP; mg_slot=(mg_slot+1)%MG_RING;
     void **h=mg_h+s, **d=mg_d+s; int n=g->n;
-    memcpy(h,g->A,n*sizeof(void*)); memcpy(h+MG_MAXP,g->B,n*sizeof(void*));
-    memcpy(h+2*MG_MAXP,g->C,n*sizeof(void*));
-    ck(cudaMemcpyAsync(d,h,3*MG_MAXP*sizeof(void*),cudaMemcpyHostToDevice,0),"mg ptr h2d");
+    ck(cudaEventSynchronize(mg_ev[sl]),"mg slot wait");
+    memcpy(h,g->A,n*sizeof(void*)); memcpy(h+n,g->B,n*sizeof(void*)); memcpy(h+2*n,g->C,n*sizeof(void*));
+    ck(cudaMemcpyAsync(d,h,3*n*sizeof(void*),cudaMemcpyHostToDevice,0),"mg ptr h2d");
+    ck(cudaEventRecord(mg_ev[sl],0),"mg slot rec");
     ckb(cublasSgemmGroupedBatched(CB,g->ta,g->tb,g->m,g->nn,g->k,g->al,(const float*const*)d,g->lda,
-        (const float*const*)(d+MG_MAXP),g->ldb,g->be,(float*const*)(d+2*MG_MAXP),g->ldc,n,g->gs),"mg grouped");
+        (const float*const*)(d+n),g->ldb,g->be,(float*const*)(d+2*n),g->ldc,n,g->gs),"mg grouped");
     g->n=0;
 }
 static void mg_flush(void){ mg_run(&mgq[0]); mg_run(&mgq[1]); mg_run(&mgq[2]); }
@@ -3378,6 +3391,8 @@ typedef struct { int N, tr;   /* tr: training step (BF16 FFN/MoE paths); eval/se
     int   *hcap; size_t Np;     /* top-K: per (l,k) SB capacity (0 = compact/grouped); padded rows */
     int   mrgK;                 /* merged top-K: bf16 scratch holds mrgK*N rows (0 = off) */
     float *rt,*drt,*d_gate,*Xp,*gp,*up,*ap,*yp,*dyp,*dap,*dgp,*dup,*dXp;
+    /* train arenas make up/dap/dgp/dup on first use by the path that needs them (ga_lz): bytes held; NFm = Np*F */
+    size_t upB,dapB,dgpB,dupB,NFm;
     /* CUDALM_MOE_STASH: per-layer copies of the expert forward's gp/up/yp, so
      * moe_backward does not have to re-run w1/w3/w2. NULL = recompute. */
     float **gpS,**upS,**ypS;
@@ -3440,13 +3455,24 @@ __global__ void k_nggate_b(float*dy,const float*v,const float*hn,const float*kn,
 #include "cpu_kern.h"
 #endif
 
-/* FFN scratch widths: gg/uu of layer l hold the dense FFN, or the shared expert on sparse layers */
-static int ga_shw(void){ const char*e=getenv("CUDALM_SHARED_F"); int v=e?atoi(e):0; return v>0?v:0; }
-static int ga_w(int l){ int s=ga_shw(); return lyT(&gC,l)?(s>gC.F?s:gC.F):lyF(&gC,l); }
-static int ga_fx(void){ int m=FXW(&gC), s=ga_shw(); return s>m?s:m; }
+/* FFN scratch widths: gg/uu of layer l hold the dense FFN, or the shared expert on sparse layers (0: none, left
+ * NULL); acttmp/dact/dg/du the widest of those. CUDALM_GA_FULL=1 restores the old arena: expert-F scratch on
+ * sparse layers, the fp32 MoE scratch and the unused backward buffers allocated up front. */
+static int ga_full(void){ return env_i("CUDALM_GA_FULL",0)!=0; }
+static int ga_shw(void){ const char*e=getenv("CUDALM_SHARED_F"); int v=e?atoi(e):0; return v>0&&(gC.n_exp>0||ga_full())?v:0; }
+static int ga_w(int l){ int s=ga_shw(); return !lyT(&gC,l)?lyF(&gC,l):ga_full()&&gC.F>s?gC.F:s; }
+static int ga_fx(void){ int m=ga_full()?FXW(&gC):0, s=ga_shw();
+    for(int l=0;l<gC.L;l++) if(!lyT(&gC,l)&&lyF(&gC,l)>m) m=lyF(&gC,l);
+    return s>m?s:m; }
+static float* ga_dm(size_t b){ return b?(float*)dmalloc(b):NULL; }
+/* MoE scratch made on first use by the path that needs it; *have = bytes held, regrown if a later path needs more */
+static float* ga_lz(float**p,size_t*have,size_t need){
+    if(need>*have){ if(*p) cudaFree(*p); *p=(float*)dmalloc(need); *have=need; } return *p; }
+static float* ga_up(GA*a){ return a->up?a->up:ga_lz(&a->up,&a->upB,a->NFm*4); }
+static void ga_moe32(GA*a){ size_t b=a->NFm*4; ga_lz(&a->dap,&a->dapB,b); ga_lz(&a->dgp,&a->dgpB,b); ga_lz(&a->dup,&a->dupB,b); }
 static GA* ga_new(int N,int train){
     GA*a=(GA*)calloc(1,sizeof(GA)); a->N=N;
-    int L=gC.L,D=gC.D,F=gC.F,KD=gC.KD,V=gC.V,H=gC.H,T=gC.T;
+    int L=gC.L,D=gC.D,F=gC.F,KD=gC.KD,V=gC.V,H=gC.H,T=gC.T, full=ga_full();
     size_t ND=(size_t)N*D,NKD=(size_t)N*KD,NF=(size_t)N*F, NFX=(size_t)N*ga_fx();
     int ch=N<g_chrows?N:g_chrows;
     #define ARR(x) a->x=(float**)malloc(sizeof(float*)*L)
@@ -3456,23 +3482,24 @@ static GA* ga_new(int N,int train){
         a->a_in[l]=(float*)dmalloc(ND*4);   a->a_norm[l]=(float*)dmalloc(ND*4); a->r1[l]=(float*)dmalloc((size_t)N*4);
         a->qh[l]=(float*)dmalloc(ND*4);     a->kh[l]=(float*)dmalloc(NKD*4);    a->vh[l]=(float*)dmalloc(NKD*4);
         a->att[l]=(float*)dmalloc(ND*4);    a->f_in[l]=(float*)dmalloc(ND*4);   a->f_norm[l]=(float*)dmalloc(ND*4);
-        a->r2[l]=(float*)dmalloc((size_t)N*4); a->gg[l]=(float*)dmalloc((size_t)N*ga_w(l)*4); a->uu[l]=(float*)dmalloc((size_t)N*ga_w(l)*4);
+        a->r2[l]=(float*)dmalloc((size_t)N*4); a->gg[l]=ga_dm((size_t)N*ga_w(l)*4); a->uu[l]=ga_dm((size_t)N*ga_w(l)*4);
         /* per-layer log-sum-exp: lets backward skip re-running the attention
          * forward, at ~6 MB for m50 (L*B*H*T floats). */
         a->lse[l]=(float*)dmalloc((size_t)(N/T)*H*T*4);
     }
     a->x_final=(float*)dmalloc(ND*4); a->fn=(float*)dmalloc(ND*4); a->fnr=(float*)dmalloc((size_t)N*4);
-    a->acttmp=(float*)dmalloc(NFX*4);
+    a->acttmp=ga_dm(NFX*4);
     if(g_attg){ a->agz=(float**)malloc(sizeof(float*)*L); for(int l=0;l<L;l++) a->agz[l]=(float*)dmalloc(ND*4);
                 a->attg=(float*)dmalloc(ND*4); if(train) a->dz=(float*)dmalloc(ND*4); }
     a->logits=(float*)dmalloc((size_t)ch*V*4);
     if(train){
         a->dlogits=(float*)dmalloc((size_t)ch*V*4); a->lossb=(float*)dmalloc((size_t)N*4);
-        a->dout=(float*)dmalloc(ND*4); a->dfn=(float*)dmalloc(ND*4); a->dact=(float*)dmalloc(NFX*4);
-        a->dg=(float*)dmalloc(NFX*4);   a->du=(float*)dmalloc(NFX*4);  a->dfnorm=(float*)dmalloc(ND*4);
-        a->d2=(float*)dmalloc(ND*4);   a->dfin=(float*)dmalloc(ND*4);a->datt=(float*)dmalloc(ND*4);
+        a->dout=(float*)dmalloc(ND*4); a->dfn=(float*)dmalloc(ND*4); a->dact=ga_dm(NFX*4);
+        a->dg=ga_dm(NFX*4);   a->du=ga_dm(NFX*4);  a->dfnorm=(float*)dmalloc(ND*4);
+        if(full){ a->d2=(float*)dmalloc(ND*4); a->dfin=(float*)dmalloc(ND*4); a->dain=(float*)dmalloc(ND*4); }  /* d2: canon only, ga_x1 */
+        a->datt=(float*)dmalloc(ND*4);
         a->dq=(float*)dmalloc(ND*4);   a->dk=(float*)dmalloc(NKD*4); a->dv=(float*)dmalloc(NKD*4);
-        a->danorm=(float*)dmalloc(ND*4); a->dain=(float*)dmalloc(ND*4);
+        a->danorm=(float*)dmalloc(ND*4);
         a->drow=(float*)dmalloc((size_t)(N/T)*H*T*4);
         if(g_mask_head){                        /* only allocated when masking is on */
             a->fnk=(float*)dmalloc(ND*4); a->dfnk=(float*)dmalloc(ND*4);
@@ -3496,7 +3523,7 @@ static GA* ga_new(int N,int train){
         a->rprobs=(float**)malloc(sizeof(float*)*L); a->gate=(float**)malloc(sizeof(float*)*L);
         a->assign=(int**)malloc(sizeof(int*)*L);     a->perm=(int**)malloc(sizeof(int*)*L);
         int K=g_topk<1?1:g_topk; if(K>E)K=E;
-        size_t Np=a->Np=moe_np(N); ND=Np*D; NF=Np*F;   /* expert scratch is capacity-padded */
+        size_t Np=a->Np=moe_np(N); ND=Np*D; NF=a->NFm=Np*F;   /* expert scratch is capacity-padded */
         for(int l=0;l<L;l++){
             a->rprobs[l]=(float*)dmalloc((size_t)N*E*4); a->gate[l]=(float*)dmalloc((size_t)K*N*4);
             a->assign[l]=(int*)dmalloc((size_t)K*N*4);    a->perm[l]=(int*)dmalloc((size_t)K*Np*4);
@@ -3510,14 +3537,22 @@ static GA* ga_new(int N,int train){
         /* with the stash on, the shared gp/up/yp are never read -- every use
          * goes through gpS/upS/ypS. Skipping them returns 52 MB, which is the
          * difference between the stash fitting and not. */
+        /* up: fp32 expert paths only (eval arenas; a train arena on fallback or in-process eval). A merged train
+         * arena keeps it in gp's 2nd slice: only the merged path uses gp past NF, and it never reads up. */
         if(!(train && g_moe_stash)){
-            a->gp=(float*)dmalloc(NF*4*kg); a->up=(float*)dmalloc(NF*4); a->yp=(float*)dmalloc(ND*2*km);
+            a->gp=(float*)dmalloc(NF*4*kg);
+            if(!train||full){ a->up=(float*)dmalloc(NF*4); a->yp=(float*)dmalloc(ND*2*km); a->upB=NF*4; }
+            else if(kg>1){ a->up=a->gp+NF; a->upB=NF*4; }
         }
         a->d_cnt=(int*)dmalloc((size_t)E*4);
         if(train){
             a->drt=(float*)dmalloc((size_t)N*E*4); a->d_gate=(float*)dmalloc((size_t)(g_topk<1?1:g_topk)*N*4);
-            a->dyp=(float*)dmalloc(ND*2*km); a->dap=(float*)dmalloc(NF*2*km);
-            a->dgp=(float*)dmalloc(NF*4); a->dup=(float*)dmalloc(NF*4); a->dXp=(float*)dmalloc(ND*2*km);
+            a->dyp=(float*)dmalloc(ND*2*km); a->dXp=(float*)dmalloc(ND*2*km);
+            /* yp is dead once the forward has combined it, and every dgate kernel reads its yp row before writing
+             * the same dyp row, so without the stash they share one buffer */
+            if(!g_moe_stash&&!full) a->yp=a->dyp;
+            if(full){ a->dap=(float*)dmalloc(NF*2*km); a->dgp=(float*)dmalloc(NF*4); a->dup=(float*)dmalloc(NF*4);
+                      a->dapB=NF*2*km; a->dgpB=a->dupB=NF*4; }
             if(g_moe_stash){
                 a->gpS=(float**)malloc(sizeof(float*)*L); a->upS=(float**)malloc(sizeof(float*)*L);
                 a->ypS=(float**)malloc(sizeof(float*)*L);
@@ -3582,7 +3617,8 @@ __global__ void k_gp_scatter(const int*asn,int N,int E,int NC,const int*co,int*p
     extern __shared__ int wc[];                   /* [32 warps][E] */
     int c=blockIdx.x, k=blockIdx.y, n=c*GP_T+threadIdx.x, w=threadIdx.x>>5, ln=threadIdx.x&31;
     for(int i=threadIdx.x;i<32*E;i+=blockDim.x) wc[i]=0; __syncthreads();
-    int e=n<N?asn[(size_t)k*N+n]:-1; unsigned pe=__match_any_sync(0xffffffffu,e);
+    int e=n<N?asn[(size_t)k*N+n]:-1; if((unsigned)e>=(unsigned)E) e=-1;   /* bad id: skip, k_gp_hist flagged it */
+    unsigned pe=__match_any_sync(0xffffffffu,e);
     int r=__popc(pe&((1u<<ln)-1));
     if(e>=0&&r==0) wc[w*E+e]=__popc(pe);
     __syncthreads();
@@ -3590,29 +3626,33 @@ __global__ void k_gp_scatter(const int*asn,int N,int E,int NC,const int*co,int*p
     int pos=co[((size_t)k*E+e)*NC+c]+r; for(int j=0;j<w;j++) pos+=wc[j*E+e];
     perm[(size_t)k*Np+pos]=n; if(inv) inv[(size_t)k*N+n]=pos;
 }
-static int *g_gp_d=0, *g_gp_h=0; static size_t g_gp_n=0;
+static int *g_gp_d=0, *g_gp_h=0; static size_t g_gp_n=0, g_gp_hn=0;
 /* O2 merged top-K (CUDALM_MOE_MERGE, default 1): all K passes as ONE expert-grouped pass of K*N rows
  * (perm entries n' = k*N+n), so each expert GEMM sees ~K x the rows and the launches halve. g_minv
- * (inverse perm, per layer) lets a per-token combine add the K contributions in pass order. */
-static int g_mrgL[64]; static int *g_moff=0, *g_minv=0; static size_t g_minvc=0;
+ * (inverse perm, per layer at stride mrgK*N = the arena's max top-K, so a per-layer K never overlaps)
+ * lets a per-token combine add the K contributions in pass order. */
+static int g_mrgL[64]; static int *g_moff=0, *g_minv=0; static size_t g_minvc=0, g_moffc=0;
+static inline int* minv_l(const GA*a,int l,int N){ return g_minv+(size_t)l*a->mrgK*N; }
 /* returns 1 if it built perm + host offsets (all K passes), 0 to fall back to the host build */
 static int moe_gperm(GA*a,int l,int N,int E,int Km,int K,float*out,int mrg=0){
     if(!g_gperm||E>256) return 0;
     int NC=(N+GP_T-1)/GP_T, KN=K*N, NCm=mrg?(KN+GP_T-1)/GP_T:0; size_t nh=(size_t)K*(E+1)+(E+1)+1;
     size_t need=(size_t)K*E*NC+(size_t)E*NCm+nh;
-    if(need>g_gp_n){ if(g_gp_d){ cudaFree(g_gp_d); cudaFreeHost(g_gp_h); }
-        g_gp_d=(int*)dmalloc(need*4); ck(cudaHostAlloc((void**)&g_gp_h,nh*4,0),"gperm pin"); g_gp_n=need; }
+    if(need>g_gp_n){ if(g_gp_d) cudaFree(g_gp_d); g_gp_d=(int*)dmalloc(need*4); g_gp_n=need; }
+    if(nh>g_gp_hn){ if(g_gp_h) cudaFreeHost(g_gp_h); ck(cudaHostAlloc((void**)&g_gp_h,nh*4,0),"gperm pin"); g_gp_hn=nh; }
     int *ch=g_gp_d, *chm=ch+(size_t)K*E*NC, *off=chm+(size_t)E*NCm, *offm=off+(size_t)K*(E+1), *bad=offm+E+1;
     cudaMemsetAsync(bad,0,4,0);
     KL(k_gp_hist,dim3(NC,K),GP_T,E*4)(a->assign[l],N,E,NC,ch,bad);
     KL(k_gp_scan,K,256,E*4)(ch,E,NC,off);
     if(!mrg) KL(k_gp_scatter,dim3(NC,K),GP_T,32*E*4)(a->assign[l],N,E,NC,ch,a->perm[l],a->Np,(int*)NULL);
     else {      /* per-pass counts above (aux/bias/stats); the merged grouping below */
-        if((size_t)gC.L*KN>g_minvc){ if(g_minv) cudaFree(g_minv); g_minvc=(size_t)gC.L*KN; g_minv=(int*)dmalloc(g_minvc*4); }
-        if(!g_moff) g_moff=(int*)calloc((size_t)gC.L*(gC.n_exp+1),sizeof(int));
+        /* sizes are fixed per arena/config, so a regrow only happens at the first merged layer of a forward */
+        size_t ni=(size_t)gC.L*a->mrgK*N, no=(size_t)gC.L*(gC.n_exp+1);
+        if(ni>g_minvc){ if(g_minv) cudaFree(g_minv); g_minvc=ni; g_minv=(int*)dmalloc(ni*4); }
+        if(no>g_moffc){ free(g_moff); g_moffc=no; g_moff=(int*)calloc(no,sizeof(int)); }
         KL(k_gp_hist,dim3(NCm,1),GP_T,E*4)(a->assign[l],KN,E,NCm,chm,bad);
         KL(k_gp_scan,1,256,E*4)(chm,E,NCm,offm);
-        KL(k_gp_scatter,dim3(NCm,1),GP_T,32*E*4)(a->assign[l],KN,E,NCm,chm,a->perm[l],0,g_minv+(size_t)l*KN);
+        KL(k_gp_scatter,dim3(NCm,1),GP_T,32*E*4)(a->assign[l],KN,E,NCm,chm,a->perm[l],0,minv_l(a,l,N));
     }
     ck(cudaMemcpyAsync(g_gp_h,off,nh*4,cudaMemcpyDeviceToHost,0),"gperm off d2h");
     if(g_ovl_fn&&out){
@@ -3664,30 +3704,30 @@ static void moe_perm_all(GA*a,int l,int N,int E,int Km,int K,int sb,float*out){
     ck(cudaMemcpyAsync(a->perm[l],a->h_perm,(size_t)K*Np*4,cudaMemcpyHostToDevice,0),"perm h2d");
 }
 
-static size_t mem_tok_bytes(int N);
-static size_t ga_bytes(int N,int train){   /* for the pre-flight VRAM report */
-    int L=gC.L,D=gC.D,F=gC.F,KD=gC.KD,V=gC.V,H=gC.H,T=gC.T;
-    size_t ND=(size_t)N*D,NKD=(size_t)N*KD,NF=(size_t)N*F, ch=(size_t)(N<g_chrows?N:g_chrows), NFX=(size_t)N*ga_fx();
-    size_t per=6*ND+2*NKD+2*(size_t)N+(size_t)(N/T)*H*T;
+static size_t mem_tok_bytes(int N); static size_t ga_xbytes(int N,int train);
+/* mirrors ga_new (pre-flight report, auto_batch, stash decision); ga_xbytes adds what is allocated on first use */
+static size_t ga_bytes(int N,int train){
+    int L=gC.L,D=gC.D,F=gC.F,KD=gC.KD,V=gC.V,H=gC.H,T=gC.T, full=ga_full();
+    size_t ND=(size_t)N*D,NKD=(size_t)N*KD, ch=(size_t)(N<g_chrows?N:g_chrows), NFX=(size_t)N*ga_fx(), NT=(size_t)(N/T)*H*T;
+    size_t per=6*ND+2*NKD+2*(size_t)N+NT;
     size_t tot=(size_t)L*per + 2*ND + N + NFX + ch*V;
     for(int l=0;l<L;l++) tot += 2*(size_t)N*ga_w(l);
-    if(train) tot += ch*V + N + 6*ND + 3*NFX + 2*ND + 2*NKD + 2*ND + (size_t)(N/T)*H*T;
+    if(g_attg) tot += (size_t)L*ND + ND + (train?ND:0);      /* agz, attg, dz */
+    if(train) tot += ch*V + N + 6*ND + 3*NFX + 2*NKD + NT + (full?3*ND:0);   /* dlogits .. drow; GA_FULL: d2/dfin/dain */
     if(train && g_mask_head) tot += 2*ND + 2*(size_t)N;      /* fnk/dfnk, keep/tgtk */
-    if(gC.n_exp>0){                       /* router state per layer + shared expert scratch */
-        size_t E=(size_t)gC.n_exp;
-        tot += (size_t)L*((size_t)N*E + 3*(size_t)N);
-        tot += (size_t)N*E;                                  /* rt */
+    if(gC.n_exp>0){
+        size_t E=(size_t)gC.n_exp, K=g_topk<1?1:g_topk; if(K>E) K=E;
         size_t Np=moe_np(N), PD=Np*D, PF=Np*F;              /* expert scratch is capacity-padded */
-        tot += (size_t)L*(Np-N)*(g_topk<1?1:g_topk);         /* padded perm */
-        size_t K=g_topk<1?1:g_topk, km=train&&g_moemrg&&K>2?K:2, kg=train&&g_moemrg&&K>1?K:1;  /* merged: K*N bf16 rows */
-        if(train && g_moe_stash) tot += (PD + PF)*km/2;      /* Xp, ap only */
-        else                     tot += (2*PD + PF)*km/2 + PF*(kg+1);   /* Xp, yp, ap, gp, up */
-        if(train) tot += (size_t)N*E + N + (2*PD + PF)*km/2 + 2*PF;     /* drt, d_gate, dyp/dXp/dap, dgp/dup */
-        if(train && g_moe_stash) tot += (size_t)NSPARSE(&gC)*(2*PF+PD)*(g_topk<1?1:g_topk); /* gpS/upS/ypS, per pass */
+        size_t km=train&&g_moemrg&&K>2?K:2, kg=train&&g_moemrg&&K>1?K:1, st=train&&g_moe_stash;  /* merged: K*N bf16 rows */
+        tot += (size_t)L*((size_t)N*E + 2*K*N + K*Np) + (size_t)N*E + E;   /* rprobs/gate/assign/perm, rt, d_cnt */
+        tot += (PD + PF)*km/2;                                /* Xp, ap */
+        if(!st) tot += PF*kg + (!train||full ? PF + PD*km/2 : 0);   /* gp; up, yp (train: lazy or aliased) */
+        if(train) tot += (size_t)N*E + (size_t)(g_topk<1?1:g_topk)*N + PD*km + (full ? PF*km/2 + 2*PF : 0);  /* drt, d_gate, dyp/dXp; dap/dgp/dup */
+        if(st) tot += (size_t)NSPARSE(&gC)*(2*PF+PD)*K;      /* gpS/upS/ypS, per pass */
     }
     size_t h16=0;                          /* fp16 attention operands, 2 bytes each */
     if(g_fp16){ h16 = (size_t)L*(ND+2*NKD)*2; if(train) h16 += ND*2; }
-    return tot*4 + h16 + mem_tok_bytes(N);
+    return tot*4 + h16 + mem_tok_bytes(N) + ga_xbytes(N,train);
 }
 
 /* ---- launch helpers ---- */
@@ -4002,7 +4042,7 @@ static void hb_atb(const hbf*A,const hbf*B,float*C,int M,int K,int N){ hb_g(CUBL
 typedef struct { int n; cublasOperation_t ta[MG_MAXP],tb[MG_MAXP];
     int m[MG_MAXP],nn[MG_MAXP],k[MG_MAXP],lda[MG_MAXP],ldb[MG_MAXP],ldc[MG_MAXP],gs[MG_MAXP];
     float al[MG_MAXP],be[MG_MAXP]; const void*A[MG_MAXP],*B[MG_MAXP]; void*C[MG_MAXP]; } MGbq;
-static MGbq mgbq; static void **mgb_h=0,**mgb_d=0; static int mgb_slot=0;
+static MGbq mgbq; static void **mgb_h=0,**mgb_d=0; static int mgb_slot=0; static cudaEvent_t mgb_ev[MG_RING];   /* ring as mg_run */
 static void mgb_push(cublasOperation_t ta,cublasOperation_t tb,int m,int n,int k,const hbf*A,int lda,const hbf*B,int ldb,float beta,hbf*C,int ldc){
     MGbq*g=&mgbq; int i=g->n++;
     if(i>=MG_MAXP){ fprintf(stderr,"mgb queue overflow\n"); exit(1); }
@@ -4012,13 +4052,16 @@ static void mgb_push(cublasOperation_t ta,cublasOperation_t tb,int m,int n,int k
 static void mgb_run(void){
     MGbq*g=&mgbq; if(!g->n) return;
     if(!mgb_h){ ck(cudaHostAlloc((void**)&mgb_h,(size_t)MG_RING*3*MG_MAXP*sizeof(void*),0),"mgb host");
-                ck(cudaMalloc((void**)&mgb_d,(size_t)MG_RING*3*MG_MAXP*sizeof(void*)),"mgb dev"); }
-    size_t s=(size_t)mgb_slot*3*MG_MAXP; mgb_slot=(mgb_slot+1)%MG_RING;
+                ck(cudaMalloc((void**)&mgb_d,(size_t)MG_RING*3*MG_MAXP*sizeof(void*)),"mgb dev");
+                for(int i=0;i<MG_RING;i++) ck(cudaEventCreateWithFlags(&mgb_ev[i],cudaEventDisableTiming),"mgb ev"); }
+    int sl=mgb_slot; size_t s=(size_t)sl*3*MG_MAXP; mgb_slot=(mgb_slot+1)%MG_RING;
     void **h=mgb_h+s, **d=mgb_d+s; int n=g->n;
-    memcpy(h,g->A,n*sizeof(void*)); memcpy(h+MG_MAXP,g->B,n*sizeof(void*)); memcpy(h+2*MG_MAXP,g->C,n*sizeof(void*));
-    ck(cudaMemcpyAsync(d,h,3*MG_MAXP*sizeof(void*),cudaMemcpyHostToDevice,0),"mgb ptr h2d");
+    ck(cudaEventSynchronize(mgb_ev[sl]),"mgb slot wait");
+    memcpy(h,g->A,n*sizeof(void*)); memcpy(h+n,g->B,n*sizeof(void*)); memcpy(h+2*n,g->C,n*sizeof(void*));
+    ck(cudaMemcpyAsync(d,h,3*n*sizeof(void*),cudaMemcpyHostToDevice,0),"mgb ptr h2d");
+    ck(cudaEventRecord(mgb_ev[sl],0),"mgb slot rec");
     ckb(cublasGemmGroupedBatchedEx(CB,g->ta,g->tb,g->m,g->nn,g->k,g->al,(const void*const*)d,CUDA_R_16BF,g->lda,
-        (const void*const*)(d+MG_MAXP),CUDA_R_16BF,g->ldb,g->be,(void*const*)(d+2*MG_MAXP),CUDA_R_16BF,g->ldc,n,g->gs,
+        (const void*const*)(d+n),CUDA_R_16BF,g->ldb,g->be,(void*const*)(d+2*n),CUDA_R_16BF,g->ldc,n,g->gs,
         CUBLAS_COMPUTE_32F),"mgb grouped");
     g->n=0;
 }
@@ -4329,7 +4372,7 @@ static void bfm_fwd_mrg(const float*P,const Off*rd,GA*a,int l,int N,int E,int K,
     hbf *W=bfm_w(l,P+rd->w1[l],P+rd->w3[l],P+rd->w2[l],(size_t)E*D*F,F);
     KL(k_gather_bfm,KN,rb)(a->f_norm[l],a->perm[l],(hbf*)a->Xp,D,N);
     bfm_ffn(W,a,off,KN,E,D,F,(hbf*)gp0,(hbf*)yp0,a->gpS!=NULL);
-    KL(k_combine_bf,N,rb)((hbf*)yp0,g_minv+(size_t)l*KN,a->gate[l],out,N,K,D);
+    KL(k_combine_bf,N,rb)((hbf*)yp0,minv_l(a,l,N),a->gate[l],out,N,K,D);
     if(g_prof>1) kchk("fm scatter",l);
 }
 /* per pass: dyp = gate*dout, dap = dyp W2^T, dgu = swiglu'(gu), dXp = dgu W13^T scattered into
@@ -4337,7 +4380,8 @@ static void bfm_fwd_mrg(const float*P,const Off*rd,GA*a,int l,int N,int E,int K,
 static void bfm_bwd(const float*P,float*G,const Off*og,GA*a,int l,int N,int E,int Km,int K,float*gp0,float*up0,float*yp0){
     int D=gC.D,F=gC.F; size_t Np=a->Np, DF=(size_t)D*F, EDF=(size_t)E*DF, st=3*EDF; int rb=RB4(D/2); (void)up0;
     hbf *W=g_bfm[bfm_slot(l)], *T=bf_slot(&g_bfT,&g_bfTc,(size_t)K*st);
-    hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap, *dyp=(hbf*)a->dyp, *dap=(hbf*)a->dap, *dgu=(hbf*)a->dgp, *dXp=(hbf*)a->dXp;
+    hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap, *dyp=(hbf*)a->dyp, *dXp=(hbf*)a->dXp,
+        *dap=(hbf*)ga_lz(&a->dap,&a->dapB,a->NFm*2), *dgu=(hbf*)ga_lz(&a->dgp,&a->dgpB,a->NFm*4);
     for(int k=0;k<K;k++){
         int *off=a->hoff+((size_t)l*Km+k)*(gC.n_exp+1), *prm=a->perm[l]+(size_t)k*Np; size_t sk=a->gpS?(size_t)k:0;
         hbf *gu=(hbf*)(gp0+sk*Np*F), *yp=(hbf*)(yp0+sk*Np*D), *T13=T+k*st, *T2=T13+2*EDF;
@@ -4363,14 +4407,16 @@ static void bfm_bwd(const float*P,float*G,const Off*og,GA*a,int l,int N,int E,in
 }
 static void bfm_bwd_mrg(const float*P,float*G,const Off*og,GA*a,int l,int N,int E,int K,float*gp0,float*yp0){
     int D=gC.D,F=gC.F,KN=K*N,rb=RB4(D/2); size_t DF=(size_t)D*F, EDF=(size_t)E*DF, st=3*EDF;
-    const int*off=g_moff+(size_t)l*(gC.n_exp+1), *inv=g_minv+(size_t)l*KN;
+    const int*off=g_moff+(size_t)l*(gC.n_exp+1), *inv=minv_l(a,l,N);
     hbf *W=g_bfm[bfm_slot(l)], *T13=bf_slot(&g_bfT,&g_bfTc,st), *T2=T13+2*EDF;
     hbf *Xp=(hbf*)a->Xp, *ap=(hbf*)a->ap, *dyp=(hbf*)a->dyp, *dap=(hbf*)a->dap, *dXp=(hbf*)a->dXp, *gu=(hbf*)gp0, *yp=(hbf*)yp0, *dgu=gu;
     if(!a->gpS&&g_swb&&swf_ok(D,F,E)){   /* L5b: dXp holds dO until the dgrad GEMM, dap the d_gate partials */
+        float*part=ga_lz(&a->dap,&a->dapB,(size_t)KN*2*((F+SW_BN-1)/SW_BN)*4);   /* d_gate partials only */
         KL(k_gather3_bfm,KN,rb)(a->f_norm[l],a->dout,a->perm[l],a->gate[l],Xp,dXp,dyp,D,N);
-        moe_bwd_fused(Xp,dXp,W,W+2*EDF,a->gate[l],a->perm[l],ap,dgu,(float*)dap,a->d_gate,off,E,D,F,KN);
+        moe_bwd_fused(Xp,dXp,W,W+2*EDF,a->gate[l],a->perm[l],ap,dgu,part,a->d_gate,off,E,D,F,KN);
         if(g_prof>1) kchk("bm gather+dgate",l);
     } else {
+    dap=(hbf*)ga_lz(&a->dap,&a->dapB,(size_t)KN*F*2);
     if(!a->gpS){ KL(k_gather_bfm,KN,rb)(a->f_norm[l],a->perm[l],Xp,D,N); bfm_ffn(W,a,off,KN,E,D,F,gu,yp); }   /* no stash: recompute */
     KL(k_moe_dgate_bfm,KN,rb)(a->dout,yp,a->perm[l],a->gate[l],a->d_gate,dyp,a->f_norm[l],Xp,D,N);
     if(a->gpS) KL(k_swig_bf2,nblk((size_t)KN*F/2,TPB),TPB)(gu,ap,F,(size_t)KN*F/2);
@@ -4440,7 +4486,7 @@ static void moe_forward(const float*P,const Off*o,GA*a,int l,float*out,int N){
     g_ab(g_rpre?rpre_x(P,rd,a,l,N):a->f_norm[l],P+rd->wr[l],a->rt,N,D,E);   /* router logits */
     if(g_topk<=1&&(g_t1old||g_route_mode)){
       KL(k_router_top1,nblk(N,TPB),TPB)(a->rt,a->rprobs[l],a->assign[l],a->gate[l],N,E,mbias(l)); zl_fwd(a,l,N,E);
-      moe_perm(a,l,N,E);
+      moe_perm(a,l,N,E); if(!up) up=ga_up(a);
       int *off=a->hoff+(size_t)l*(gC.n_exp+1);
       e_cpy(out,a->f_in[l],(size_t)N*D);                             /* residual */
       KL(k_gather,nblk((size_t)N*D,TPB),TPB)(a->f_norm[l],a->perm[l],a->Xp,N,D);
@@ -4472,6 +4518,7 @@ static void moe_forward(const float*P,const Off*o,GA*a,int l,float*out,int N){
       if(l<64) g_mrgL[l]=mg;
       if(mg){ bfm_fwd_mrg(P,rd,a,l,N,E,K,out,gp0,yp0); return; }
       if(bfm_on(a,f8f,sb)){ bfm_fwd(P,rd,a,l,N,E,Km,K,out,gp0,up0,yp0); return; }
+      if(!up0) up0=ga_up(a);
       for(int k=0;k<K;k++){                                          /* each pass = one top-1 FFN, summed */
         int *off=a->hoff+((size_t)l*Km+k)*(gC.n_exp+1), cap=a->hcap[(size_t)l*Km+k], nr=cap?E*cap:N;
         int *prm=a->perm[l]+(size_t)k*Np;
@@ -4524,6 +4571,7 @@ static void moe_backward(const float*P,float*G,const Off*o,GA*a,int l,int N){
      * elementwise swiglu are pure memory traffic, while w1/w3/w2 are three of
      * the nine expert GEMMs and ~9% of every training step's FLOPs. Stashed and
      * recomputed values are bit-identical, so this changes no result. */
+    ga_moe32(a); if(!up) up=ga_up(a);
     KL(k_gather,nblk((size_t)N*D,TPB),TPB)(a->f_norm[l],a->perm[l],a->Xp,N,D);
     if(!a->gpS) for(int e=0;e<E;e++){ int ne=off[e+1]-off[e]; if(!ne) continue;
         mg_ab(a->Xp+(size_t)off[e]*D,P+rd->w1[l]+(size_t)e*D*F,gp+(size_t)off[e]*F,ne,D,F);
@@ -4579,6 +4627,7 @@ static void moe_backward(const float*P,float*G,const Off*o,GA*a,int l,int N){
     if(l<64&&g_mrgL[l]) bfm_bwd_mrg(P,G,og,a,l,N,E,K,gp0,yp0);
     else if(bfm_on(a,moef8(1),g_moe_sb&&!moef8(1)&&!f8b&&!g_fp16gemm&&!(D&3)&&!(F&3))) bfm_bwd(P,G,og,a,l,N,E,Km,K,gp0,up0,yp0);
     else for(int k=0;k<K;k++){
+        ga_moe32(a); if(!up0) up0=ga_up(a);
         int *off=a->hoff+((size_t)l*Km+k)*(gC.n_exp+1), cap=a->hcap[(size_t)l*Km+k], nr=cap?E*cap:N;
         int *prm=a->perm[l]+(size_t)k*Np;
         size_t cD=(size_t)cap*D, cF=(size_t)cap*F, DF=(size_t)D*F;
@@ -4654,7 +4703,10 @@ static void moe_backward(const float*P,float*G,const Off*o,GA*a,int l,int N){
     { int cnt[256], cs[8*256], ps[256]={0}; for(int e=0;e<E;e++) cnt[e]=0;
       for(int k=0;k<K;k++){ int *off=a->hoff+((size_t)l*Km+k)*(gC.n_exp+1);
           for(int e=0;e<E;e++){ cs[k*E+e]=off[e+1]-off[e]; cnt[e]+=cs[k*E+e]; } }
-      static float *pc=NULL; if(!pc) ck(cudaHostAlloc((void**)&pc,64*256*sizeof(float),0),"cnt pin");
+      static float *pc=NULL; static cudaEvent_t pcev[64];   /* slot reuse waits for its previous upload */
+      if(!pc){ ck(cudaHostAlloc((void**)&pc,64*256*sizeof(float),0),"cnt pin");
+               for(int i=0;i<64;i++) ck(cudaEventCreateWithFlags(&pcev[i],cudaEventDisableTiming),"cnt ev"); }
+      ck(cudaEventSynchronize(pcev[l&63]),"cnt slot wait");
       float *hc=pc+(size_t)(l&63)*256, invN=1.0f/N, invKN=1.0f/((float)K*N), A=isP?MOE_AUX/NPOOL(&gC):MOE_AUX;
       if(isP)                                      /* UniPool: pool-level f = sum over the P layers */
           for(int ll=0;ll<gC.L;ll++){ if(lyT(&gC,ll)!=2) continue; int Kl=(g_topkL[ll]>0&&g_topkL[ll]<Km)?g_topkL[ll]:Km; if(Kl>E)Kl=E;
@@ -4666,7 +4718,7 @@ static void moe_backward(const float*P,float*G,const Off*o,GA*a,int l,int N){
       if(g_trc_on<0){ const char*v=getenv("CUDALM_ROUTE_STATS"); g_trc_on=v&&atoi(v); }
       if(g_trc_on&&l<64){ int mx=0; for(int e=0;e<E;e++){ g_trc[l*256+e]+=cnt[e]; if(cnt[e]>mx) mx=cnt[e]; }
           g_trs[l*2]+=(double)mx*E/((double)K*N); g_trs[l*2+1]+=1; }
-      ck(cudaMemcpyAsync(a->d_cnt,hc,(size_t)E*4,cudaMemcpyHostToDevice,0),"cnt h2d");
+      ck(cudaMemcpyAsync(a->d_cnt,hc,(size_t)E*4,cudaMemcpyHostToDevice,0),"cnt h2d"); ck(cudaEventRecord(pcev[l&63],0),"cnt rec");
       if(g_mbias_slot) mbias_upd(l,cs,K,E,(float)N/E); else mbias_upd(l,cnt,1,E,(float)K*N/E); }
     KL(k_router_bwd_topk,nblk(N,TPB),TPB)(a->rprobs[l],a->assign[l],a->d_gate,(const float*)a->d_cnt,
                                            a->drt,N,E,K);
@@ -4871,6 +4923,11 @@ static void t1_setup(const Cfg*c){
 }
 static int g_eg_on=0, g_eg_fh[24];   /* sparse engram (NGR2), defined after ngram_infer */
 static int eg_wanted(void); static void engram_setup(const Cfg*c); static int engram_load(const char*optpath);
+/* device MiB of an nt-entry table as allocated: fp32 view (rendered from the digits when q4), fp32 grad unless
+ * Q4_FOLD, then bf16 m/v (fp32 table) or digits + residual + int8 m/v + 3 per-group fp32 scales (q4) */
+static double ng_tbl_mib(size_t nt){
+    size_t b=nt*4+(g_ng_q4fold?0:nt*4)+(g_ng_q4?(nt+1)/2+3*nt+(size_t)g_ngq_ngrp*12:nt*4);
+    return b/1048576.0; }
 static void ngram_setup(const Cfg*c){
     t1_setup(c);
     const char*e=getenv("CUDALM_NGRAM");
@@ -4906,10 +4963,9 @@ static void ngram_setup(const Cfg*c){
         for(size_t i=0;i<nw;i++){ s^=s<<13; s^=s>>17; s^=s<<5; w[i]=sc*(((s&0xffffff)/(float)0x1000000)*2.0f-1.0f); }
         ck(cudaMemcpy(g_ngWk,w,nw*4,cudaMemcpyHostToDevice),"ng Wk init"); free(w); }
     if(g_ng_layer||g_ng_gate||g_ng_tri) printf("[ngram] layer=%d gate=%d tri=%d\n",g_ng_layer,g_ng_gate,g_ng_tri);
-    printf("[ngram] on: R=%d De=%d order=%d  table=%.1f MiB (%s)%s\n",
-           g_ng_R,g_ng_De,g_ng_order,
-           g_ng_q4?(double)((nt+1)/2+3*nt)/1048576.0:(double)nt*4/1048576.0,
-           g_ng_q4?"q4 digit+resid+int8 moments":"fp32 scaffold",
+    printf("[ngram] on: R=%d De=%d order=%d  table=%.1f MiB + proj %.1f MiB + %.1f KiB/token (%s)%s\n",
+           g_ng_R,g_ng_De,g_ng_order, ng_tbl_mib(nt), (double)nw*12*(1+g_ng_gate)/1048576.0, mem_tok_bytes(1)/1024.0,
+           g_ng_q4?"q4 digit+resid+int8 moments, fp32 render view":"fp32 scaffold",
            g_ng_q4fold?"  [Q4_FOLD: no full grad, lazy touched-group step]":"");
 }
 static void ngram_ensure(int N){
@@ -4991,14 +5047,19 @@ static void ng_build_touched(int N){
     if(Gt) ck(cudaMemcpyAsync(g_ng_tgiD,g_ng_htgi,(size_t)Gt*4,cudaMemcpyHostToDevice,0),"ng tgi h2d");
 }
 /* dtw/dpos (decoder): keys from each slot's last tokens instead of the token rows */
+#ifndef CUDALM_CPU
 __global__ void k_dec_ngkey(const int*tokw,int*key,const int*pos,int B,int R,int order,int base);
+#endif
 static void ngram_forward(GA*a,const int*tokG,int N,const int*dtw=NULL,const int*dpos=NULL){
     int De=g_ng_De, D=gC.D, nk=g_ng_tri?2:1, R=g_ng_R/nk;
     float*h=a->a_in[g_ng_layer];
     ngram_ensure(N);
+#ifndef CUDALM_CPU   /* the KV decoder is GPU-only */
     if(dtw){ KL(k_dec_ngkey,nblk(N,TPB),TPB)(dtw,g_ngkey,dpos,N,R,g_ng_order,0);
         if(g_ng_tri) KL(k_dec_ngkey,nblk(N,TPB),TPB)(dtw,g_ngkey+N,dpos,N,R,g_ng_order+1,R); }
-    else { KL(k_ngram_key,nblk(N,TPB),TPB)(tokG,g_ngkey,N,gC.T,R,g_ng_order,0);
+    else
+#endif
+    { KL(k_ngram_key,nblk(N,TPB),TPB)(tokG,g_ngkey,N,gC.T,R,g_ng_order,0);
         if(g_ng_tri) KL(k_ngram_key,nblk(N,TPB),TPB)(tokG,g_ngkey+N,N,gC.T,R,g_ng_order+1,R); }   /* (order+1)-gram half */
     kchk("ng key",-1);
     KL(k_ngram_gather,nblk((size_t)N*De,TPB),TPB)(g_ng,g_ngkey,g_ngbuf,N,De,nk); kchk("ng gather",-1);
@@ -5080,13 +5141,19 @@ static void ngram_save(const char*optpath,int it){
         save_abort(f,tmp); fprintf(stderr,"ngram save FAILED for %s (previous kept)\n",path); return; }
     if(!save_commit(f,tmp,path)) fprintf(stderr,"ngram save FAILED for %s (previous kept)\n",path);
 }
+/* bytes of the table state ng_tbl_rw stores (NGR1 and NGR2 share it) */
+static long long ng_tbl_by(void){ long long nt=(long long)g_ng_R*g_ng_De;
+    return g_ng_q4?4+(nt+1)/2+3*nt+3*4LL*g_ngq_ngrp:nt*8; }
+/* sidecar loads check the file size before uploading anything, so a failed read after that is an I/O error */
+static void sc_rderr(const char*path){ fprintf(stderr,"[resume] read error in %s - state half loaded, stopping\n",path); exit(1); }
+/* returns the saved iteration (>= 1), 0 = no usable file (nothing uploaded) */
 static int ngram_load(const char*optpath){
     char path[1200]; snprintf(path,sizeof path,"%s.ng",optpath);
     FILE*f=fopen(path,"rb"); if(!f) return 0;
     char m[4]; if(fread(m,1,4,f)!=4||memcmp(m,"NGR1",4)){
         if(!memcmp(m,"NGR2",4)){ fprintf(stderr,"[ngram] resume mismatch: %s is an engram (NGR2) table, env has plain ngram\n",path); exit(1); }
-        fclose(f);return 0;}
-    int hdr[5]; if(fread(hdr,4,5,f)!=5){fclose(f);return 0;}
+        fclose(f); fprintf(stderr,"[ngram] %s is not an n-gram table - not loaded\n",path); return 0;}
+    int hdr[5]; if(fread(hdr,4,5,f)!=5){fclose(f); fprintf(stderr,"[ngram] %s: short header - not loaded\n",path); return 0;}
     if(hdr[0]!=g_ng_R||hdr[1]!=g_ng_De||hdr[2]!=g_ng_order||hdr[3]!=g_ng_q4){
         fprintf(stderr,"[ngram] resume mismatch: file R=%d De=%d order=%d q4=%d vs env R=%d De=%d order=%d q4=%d\n",
                 hdr[0],hdr[1],hdr[2],hdr[3],g_ng_R,g_ng_De,g_ng_order,g_ng_q4);
@@ -5094,52 +5161,54 @@ static int ngram_load(const char*optpath){
     }
     int it=hdr[4];
     size_t nw=(size_t)g_ng_De*gC.D, nt=(size_t)g_ng_R*g_ng_De;
+    { long long r=f_rest(f), x=(long long)nw*8+ng_tbl_by();
+      if(r!=x){ fclose(f); fprintf(stderr,"[ngram] %s holds %lld bytes of state, expected %lld (truncated?) - not loaded\n",path,r,x); return 0; } }
     { float*wh=(float*)malloc(nw*4);
-      if(fread(wh,4,nw,f)!=nw){free(wh);fclose(f);return 0;}
+      if(fread(wh,4,nw,f)!=nw) sc_rderr(path);
       ck(cudaMemcpy(g_ngW,wh,nw*4,cudaMemcpyHostToDevice),"ng load W"); free(wh); }
     { bf16*mh=(bf16*)malloc(nw*2),*vh=(bf16*)malloc(nw*2);
-      if(fread(mh,2,nw,f)!=nw||fread(vh,2,nw,f)!=nw){free(mh);free(vh);fclose(f);return 0;}
+      if(fread(mh,2,nw,f)!=nw||fread(vh,2,nw,f)!=nw) sc_rderr(path);
       ck(cudaMemcpy(g_ngWM,mh,nw*2,cudaMemcpyHostToDevice),"ng load WM");
       ck(cudaMemcpy(g_ngWV,vh,nw*2,cudaMemcpyHostToDevice),"ng load WV"); free(mh); free(vh); }
     if(g_ng_q4){
         int ng=g_ngq_ngrp; size_t nd=(nt+1)/2;
-        float sref; if(fread(&sref,4,1,f)!=1){fclose(f);return 0;}
+        float sref; if(fread(&sref,4,1,f)!=1) sc_rderr(path);
         g_ngq_spH.sref=sref;
         ck(cudaMemcpy(g_ngq_spD,&g_ngq_spH,sizeof(QSpanD),cudaMemcpyHostToDevice),"ng load span");
         { signed char*b=(signed char*)malloc(nd);
-          if(fread(b,1,nd,f)!=nd){free(b);fclose(f);return 0;}
+          if(fread(b,1,nd,f)!=nd) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_d,b,nd,cudaMemcpyHostToDevice),"ng load d"); free(b); }
         { signed char*b=(signed char*)malloc(nt);
-          if(fread(b,1,nt,f)!=nt){free(b);fclose(f);return 0;}
+          if(fread(b,1,nt,f)!=nt) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_r,b,nt,cudaMemcpyHostToDevice),"ng load r"); free(b); }
         { signed char*b=(signed char*)malloc(nt);
-          if(fread(b,1,nt,f)!=nt){free(b);fclose(f);return 0;}
+          if(fread(b,1,nt,f)!=nt) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_m8,b,nt,cudaMemcpyHostToDevice),"ng load m8"); free(b); }
         { unsigned char*b=(unsigned char*)malloc(nt);
-          if(fread(b,1,nt,f)!=nt){free(b);fclose(f);return 0;}
+          if(fread(b,1,nt,f)!=nt) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_v8,b,nt,cudaMemcpyHostToDevice),"ng load v8"); free(b); }
         { float*sb=(float*)malloc((size_t)ng*4);
-          if(fread(sb,4,ng,f)!=(size_t)ng){free(sb);fclose(f);return 0;}
+          if(fread(sb,4,ng,f)!=(size_t)ng) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_s ,sb,(size_t)ng*4,cudaMemcpyHostToDevice),"ng load s");
-          if(fread(sb,4,ng,f)!=(size_t)ng){free(sb);fclose(f);return 0;}
+          if(fread(sb,4,ng,f)!=(size_t)ng) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_ms,sb,(size_t)ng*4,cudaMemcpyHostToDevice),"ng load ms");
-          if(fread(sb,4,ng,f)!=(size_t)ng){free(sb);fclose(f);return 0;}
+          if(fread(sb,4,ng,f)!=(size_t)ng) sc_rderr(path);
           ck(cudaMemcpy(g_ngq_vs,sb,(size_t)ng*4,cudaMemcpyHostToDevice),"ng load vs"); free(sb); }
         KL(k_qlm_render,(unsigned)g_ngq_ngrp,g_ngq_grp)(
             g_ng,g_ngq_d,g_ngq_s,g_ngq_spD,1,g_ngq_grp,1,0);
         kchk("ng load render",-1);
     } else {
         { float*b=(float*)malloc(nt*4);
-          if(fread(b,4,nt,f)!=nt){free(b);fclose(f);return 0;}
+          if(fread(b,4,nt,f)!=nt) sc_rderr(path);
           ck(cudaMemcpy(g_ng,b,nt*4,cudaMemcpyHostToDevice),"ng load tbl"); free(b); }
         { bf16*mh=(bf16*)malloc(nt*2),*vh=(bf16*)malloc(nt*2);
-          if(fread(mh,2,nt,f)!=nt||fread(vh,2,nt,f)!=nt){free(mh);free(vh);fclose(f);return 0;}
+          if(fread(mh,2,nt,f)!=nt||fread(vh,2,nt,f)!=nt) sc_rderr(path);
           ck(cudaMemcpy(g_ngM,mh,nt*2,cudaMemcpyHostToDevice),"ng load M");
           ck(cudaMemcpy(g_ngV,vh,nt*2,cudaMemcpyHostToDevice),"ng load V"); free(mh); free(vh); }
     }
     fclose(f);
     printf("[ngram] resumed table+Wng from %s at iter %d\n",path,it);
-    return it;
+    return it>0?it:1;
 }
 /* CUDALM_EMB_E (20u): factorized embedding. E [V,Ee] and Up [Ee,D] are the trained parameters;
  * the tied [V,D] slot in P is rebuilt as E*Up after every step, so every reader of P+emb (head,
@@ -5223,16 +5292,19 @@ static void t1_save(const char*optpath,int it){
     if(mb) fwrite(g_mbiasH,4,(size_t)gC.L*mb,f);
     save_commit(f,tmp,path);
 }
-static void t1_load(const char*optpath){
+/* returns the saved iteration (>= 1), 0 = no file, -1 = unreadable or wrong size (nothing uploaded) */
+static int t1_load(const char*optpath){
     x1_load(optpath);
     char path[1200]; snprintf(path,sizeof path,"%s.t1",optpath);
-    FILE*f=fopen(path,"rb"); if(!f) return;
+    FILE*f=fopen(path,"rb"); if(!f) return 0;
     char m[4]; int hdr[9];
-    if(fread(m,1,4,f)!=4||memcmp(m,"T1S1",4)||fread(hdr,4,9,f)!=9){ fclose(f); return; }
+    if(fread(m,1,4,f)!=4||memcmp(m,"T1S1",4)||fread(hdr,4,9,f)!=9){ fclose(f); fprintf(stderr,"[t1] bad header in %s - not loaded\n",path); return -1; }
     int gate=g_ngram_on&&g_ng_gate, tri=g_ngram_on&&g_ng_tri;
     if(hdr[0]!=g_attg||(hdr[1]!=gC.L&&!(gC.lp&&hdr[1]==gC.lp))||hdr[2]!=gC.D||hdr[3]!=gate||(gate&&hdr[4]!=g_ng_De)||hdr[6]!=tri||hdr[7]!=g_ng_layer){
         fprintf(stderr,"[t1] %s mismatch: file attg=%d gate=%d tri=%d layer=%d vs env attg=%d gate=%d tri=%d layer=%d\n",
                 path,hdr[0],hdr[3],hdr[6],hdr[7],g_attg,gate,tri,g_ng_layer); fclose(f); exit(1); }
+    { long long r=f_rest(f), x=(hdr[0]?(long long)hdr[1]*gC.D*gC.D*8:0)+(gate?(long long)g_ng_De*gC.D*8:0)+(long long)hdr[1]*hdr[5]*4;
+      if(r!=x){ fclose(f); fprintf(stderr,"[t1] %s holds %lld bytes of state, expected %lld (truncated?) - not loaded\n",path,r,x); return -1; } }
     int ok=1;
     if(g_attg&&hdr[1]==gC.L){ size_t n=(size_t)gC.L*gC.D*gC.D; ok=t1_rw(f,g_Wg,n*4,0)&&t1_rw(f,g_WgM,n*2,0)&&t1_rw(f,g_WgV,n*2,0); }
     else if(g_attg){   /* 22e loop: a physical-depth file; each repeat pass gets its own gate (+m,v) copied from its shared layer */
@@ -5251,7 +5323,9 @@ static void t1_load(const char*optpath){
             ck(cudaMemcpy(g_mbiasD,b,n*4,cudaMemcpyHostToDevice),"t1 mbias"); }
         free(b); }
     fclose(f);
-    printf("[t1] %s %s (iter %d)\n",ok?"loaded":"PARTIAL read of",path,hdr[8]);
+    if(!ok) sc_rderr(path);
+    printf("[t1] loaded %s (iter %d)\n",path,hdr[8]);
+    return hdr[8]>0?hdr[8]:1;
 }
 static void ngram_infer(const char*path){
     char op[1100]; snprintf(op,sizeof(op),"%s.opt",path);
@@ -5373,10 +5447,10 @@ static void engram_setup(const Cfg*c){
     for(int i=0;i<g_eg_no;i++) snprintf(ob+strlen(ob),sizeof ob-strlen(ob),"%s%d",i?",":"",g_eg_ord[i]);
     for(int i=0;i<g_eg_np;i++) snprintf(lb+strlen(lb),sizeof lb-strlen(lb),"%s%d",i?",":"",g_eg_lay[i]);
     printf("[engram] on: S=%d (H=%d x orders %s) De=%d R=%d/sub (pad %d) layers=%s gate=%d conv=%d canon=%d lrmult=%g\n"
-           "[engram] table %d rows = %.1f MiB (%s)%s\n",
+           "[engram] table %d rows = %.1f MiB + %.1f KiB/token (%s)%s\n",
            g_eg_S,g_eg_H,ob,De,g_eg_Rraw,g_eg_Rp,lb,g_eg_gate,g_eg_conv,g_eg_canon,g_eg_lrm,g_ng_R,
-           g_ng_q4?(double)((nt+1)/2+3*nt)/1048576.0:(double)nt*4/1048576.0,
-           g_ng_q4?"q4 digit+resid+int8 moments":"fp32",g_ng_q4fold?"  [Q4_FOLD]":"");
+           ng_tbl_mib(nt), mem_tok_bytes(1)/1024.0,
+           g_ng_q4?"q4 digit+resid+int8 moments, fp32 render view":"fp32",g_ng_q4fold?"  [Q4_FOLD]":"");
 }
 
 /* key i=s*N+n: -1 without enough history, else a sub-table row */
@@ -5605,16 +5679,19 @@ static int engram_load(const char*optpath){
     if(bad){ fprintf(stderr,"[engram] resume mismatch (%s): file vs env hdr\n",bad==2?"hash primes/multipliers":"config");
         for(int i=0;i<23;i++) fprintf(stderr," %d:%d/%d",i,h[i],e[i]);
         fprintf(stderr,"\n"); fclose(f); exit(1); }
+    { long long D=gC.D, nw=(long long)g_eg_S*g_ng_De*D, r=f_rest(f),
+          x=(g_eg_canon?2LL*gC.V:0)+g_eg_np*(nw*8+(g_eg_gate?nw*8:0)+(g_eg_conv?D*40:0))+ng_tbl_by();
+      if(r!=x){ fclose(f); fprintf(stderr,"[engram] %s holds %lld bytes of state, expected %lld (truncated?) - not loaded\n",path,r,x); return 0; } }
     if(g_eg_canon){ unsigned short*cm=(unsigned short*)malloc((size_t)gC.V*2);
-        if(fread(cm,2,gC.V,f)!=(size_t)gC.V){ free(cm); fclose(f); return 0; }
+        if(fread(cm,2,gC.V,f)!=(size_t)gC.V) sc_rderr(path);
         if(g_eg_canon_env&&memcmp(cm,g_eg_canonH,(size_t)gC.V*2)){
             fprintf(stderr,"[engram] resume mismatch: NGRAM_CANON map differs from %s\n",path); fclose(f); exit(1); }
         memcpy(g_eg_canonH,cm,(size_t)gC.V*2); free(cm);
         ck(cudaMemcpy(g_eg_canonD,g_eg_canonH,(size_t)gC.V*2,cudaMemcpyHostToDevice),"eg canon load"); }
     int ok=eg_rw_pts(f,0)&&ng_tbl_rw(f,0);
-    fclose(f);
-    printf("[engram] %s %s at iter %d\n",ok?"resumed table+weights from":"PARTIAL read of",path,h[23]);
-    return ok?(h[23]>0?h[23]:1):0;
+    fclose(f); if(!ok) sc_rderr(path);
+    printf("[engram] resumed table+weights from %s at iter %d\n",path,h[23]);
+    return h[23]>0?h[23]:1;
 }
 /* selftest: keys/gather/scatter vs CPU; finite-difference grads through two
  * injection points (identity "layer" between them), gate+conv+canon on. */
@@ -5822,6 +5899,7 @@ static void canon_bwd(const float*dy,const float*x,int l,int c,float*dx,int N){
 static void ga_x1(GA*a){
     if(g_canA&&!a->cna){ a->cna=(float**)malloc(sizeof(float*)*gC.L); for(int l=0;l<gC.L;l++) a->cna[l]=(float*)dmalloc((size_t)a->N*gC.D*4); }
     if(g_canC&&!a->cnc){ a->cnc=(float**)malloc(sizeof(float*)*gC.L); for(int l=0;l<gC.L;l++) a->cnc[l]=(float*)dmalloc((size_t)a->N*gC.D*4); }
+    if((g_canA||g_canC)&&a->dout&&!a->d2) a->d2=(float*)dmalloc((size_t)a->N*gC.D*4);   /* canon_bwd output */
 }
 /* shared expert: out += swiglu(fn W1s, fn W3s) W2t^T; gg/uu/acttmp are free in MoE mode */
 /* ---- S2: BF16 FFN path for dense layers and the shared expert (CUDALM_BFFN, default 1) ----
@@ -6740,11 +6818,15 @@ static void ns_batch(float*X,int m,int n,int batch,float*A,float*B,float*T){
  * stride); expert matrices batch over EXPERTS within a layer, because their
  * two strides differ and cublas takes only one. */
 typedef struct { size_t off; int m,n,batch; long long stride; } MuT;
-static MuT g_mut[8+3*64]; static int g_nmut=0;
+static MuT g_mut[12+3*64]; static int g_nmut=0;   /* 5 + 3 per MoE layer + 7 deep block */
 static size_t g_mu_np=0;
 /* layer-block geometry, for telling AdamW which parameters Muon has taken */
 static size_t g_mu_l0=0,g_mu_per=0,g_mu_a2r=0, g_mu_l0b=0,g_mu_perb=0,g_mu_a2rb=0;   /* b: CUDALM_DEEP block layers */
 static float *gMuA=NULL,*gMuB=NULL,*gMuT=NULL,*gMuX=NULL,*gMuF=NULL;
+static size_t g_mu_mxA=0,g_mu_mxX=0;
+/* fp32 Newton-Schulz scratch (CUDALM_MUON_BF16=0 only; the bf16 path keeps its own slot) */
+static void mu_ns32_alloc(void){ if(gMuA) return;
+    gMuA=(float*)dmalloc(g_mu_mxA*4); gMuB=(float*)dmalloc(g_mu_mxA*4); gMuT=(float*)dmalloc(g_mu_mxX*4); }
 /* momentum + Nesterov lookahead, gathering one group's strided slice of G */
 #ifndef CUDALM_CPU
 __global__ void k_mu_gather(const float*G,float*Mo,float*X,size_t off,long long stride,
@@ -6790,7 +6872,9 @@ static void muon_build_table(const Cfg*c,const Off*o){
     g_mu_l0=o->an1[0]; g_mu_per=per;
     g_mu_a2r = o->an2[0]-o->an1[0];
     int D=c->D,KD=c->KD,F=c->F,L=c->L,E=c->n_exp>0?c->n_exp:1;
-    #define MUADD(O,M,N,B,S) do{ g_mut[g_nmut].off=(O); g_mut[g_nmut].m=(M); \
+    #define MUADD(O,M,N,B,S) do{ if(g_nmut>=(int)(sizeof g_mut/sizeof g_mut[0])){ \
+        fprintf(stderr,"[muon] tensor table full (%d groups): too many layers\n",g_nmut); exit(1); } \
+        g_mut[g_nmut].off=(O); g_mut[g_nmut].m=(M); \
         g_mut[g_nmut].n=(N); g_mut[g_nmut].batch=(B); g_mut[g_nmut].stride=(S); \
         g_mu_np+=(size_t)(M)*(size_t)(N)*(size_t)(B); g_nmut++; }while(0)
     MUADD(o->wq[0],D,D, L,(long long)per);
@@ -6826,13 +6910,13 @@ static void muon_alloc(size_t np){
         size_t A=(size_t)t->batch*p*p, X=(size_t)t->batch*t->m*t->n;
         if(A>mxA)mxA=A; if(X>mxX)mxX=X; if(t->batch>mxB)mxB=t->batch; }
     gMuM=(float*)dmalloc(np*4); ck(cudaMemset(gMuM,0,np*4),"zero muon momentum");
-    gMuA=(float*)dmalloc(mxA*4); gMuB=(float*)dmalloc(mxA*4);
-    gMuT=(float*)dmalloc(mxX*4); gMuX=(float*)dmalloc(mxX*4);
+    g_mu_mxA=mxA; g_mu_mxX=mxX; if(!g_mubf) mu_ns32_alloc();
+    gMuX=(float*)dmalloc(mxX*4);
     gMuF=(float*)dmalloc((size_t)mxB*4);
     printf("[muon] %d tensor groups, %.2fM of %.2fM params (%.0f%%) | momentum %.2f GB"
            " + %.0f MB scratch\n",
            g_nmut, g_mu_np/1e6, np/1e6, 100.0*g_mu_np/np, np*4/1e9,
-           (2.0*mxA+2.0*mxX)*4/1e6);
+           (mxX+(g_mubf?0.0:2.0*mxA+mxX))*4/1e6);
 }
 static void gpu_muon(float*P,float*G,float lr){
     static float wd=-1; if(wd<0){ const char*e=getenv("CUDALM_WD"); wd=e?(float)atof(e):0.1f; }
@@ -6843,6 +6927,7 @@ static void gpu_muon(float*P,float*G,float lr){
         KL(k_mu_gather,nblk(tot,TPB),TPB)(G,gMuM,gMuX,t->off,t->stride,mn,tot,g_muon_mom);
         KL(k_fro_inv,B,TPB)(gMuX,mn,gMuF);
         KL(k_scale_rows,nblk(tot,TPB),TPB)(gMuX,mn,gMuF,tot);
+        if(!g_mubf) mu_ns32_alloc();
         ns_batch(gMuX,m,n,B,gMuA,gMuB,gMuT);
         /* RMS-match to AdamW rather than the original sqrt(max(1,m/n)).
          * An orthogonal [m,n] matrix has RMS sqrt(min(m,n)/(m*n)) = 1/sqrt(max(m,n)),
@@ -6878,6 +6963,8 @@ static void mu_load(const char*optpath,size_t np,int start_iter){
         fclose(f); fprintf(stderr,"[muon] %s: bad header or size - momentum starts at zero\n",path); return; }
     if(it!=start_iter){ fclose(f);   /* e.g. a stretch trained without Muon, or a failed save */
         fprintf(stderr,"[muon] %s is from iter %d but the optimizer state is from %d - momentum starts at zero\n",path,it,start_iter); return; }
+    if(n!=(unsigned long long)np&&!(gC.lp&&n==(unsigned long long)(np-loop_xn(&gC)))&&!env_i("CUDALM_OPT_PARTIAL",0)){ fclose(f);
+        fprintf(stderr,"[muon] %s holds %llu params, the model has %zu - momentum starts at zero (CUDALM_OPT_PARTIAL=1 loads it as before)\n",path,n,np); return; }
     float*h=(float*)calloc(np,4); int ok=h&&fread(h,bf?2:4,(size_t)n,f)==(size_t)n; fclose(f);   /* n < np: looped model's extra norms */
     if(ok&&bf){ uint16_t*s=(uint16_t*)h; uint32_t*d=(uint32_t*)h;   /* widen in place, back to front */
         for(size_t i=(size_t)n;i-->0;) d[i]=(uint32_t)s[i]<<16; }
@@ -7336,6 +7423,9 @@ static const EnvReg g_envreg[]={
  {"CUDALM_MASK_PROMPT","1","train","chatml: loss on assistant tokens only",0},
  {"CUDALM_SAMPLER","perm","train","perm | rand",0},
  {"CUDALM_PERM_BASE","0","train","perm sampler start offset",1},
+ {"CUDALM_RESUME_ANY","0","train","resume a stage under another batch x accum even when the data order cannot be continued",1},
+ {"CUDALM_SIDECAR_RESET","0","train","resume although a sidecar (.ng/.t1/.x1) is missing or unreadable: that state starts from init",1},
+ {"CUDALM_OPT_PARTIAL","0","train","load a .opt/.mu whose size does not match the model (old lenient load)",1},
  {"CUDALM_KD","","train","teacher top-K cache (cudalm kdcache) for distillation",1},
  {"CUDALM_KD_ALPHA","0.5","train","weight of the teacher target in the CE target",1},
  {"CUDALM_KD_RENORM","0","train","1 = renormalise the teacher top-K to 1 (20n); 0 = raw top-K, missing mass on the true token",1},
@@ -7367,6 +7457,7 @@ static const EnvReg g_envreg[]={
  {"CUDALM_DQ_TC","1","perf","tensor-core dQ",0},
  {"CUDALM_FWD_TC","1","perf","tensor-core attention fwd",0},
  {"CUDALM_MOE_STASH","1","perf","stash expert fwd activations",0},
+ {"CUDALM_GA_FULL","0","perf","1 = old activation arena: dense-FFN scratch on MoE layers, all MoE scratch up front",0},
  {"CUDALM_MOE_GROUPED","7","perf","grouped MoE GEMM mask: 1 fwd, 2 dgrad, 4 wgrad",0},
  {"CUDALM_MOE_NTSER","0","perf","grouped-wgrad row cap",0},
  {"CUDALM_MOE_NOFP8","1","perf","16-aligned experts stay grouped",0},
@@ -7989,7 +8080,7 @@ static int model_hdr(const char*p,Cfg*c,char mg[4],double*mb){
     FILE*f=fopen(p,"rb"); if(!f) return -1;
     int h[256]={0}, ver=0, nh=0; size_t got=fread(mg,1,4,f);
     if(!memcmp(mg,"TLQ1",4)){ nh=11; ver=4; } else if(!memcmp(mg,"TLQ2",4)){ nh=13; ver=5; } else nh=hdr_ints(mg,&ver);
-    if(got!=4||!nh||fread(h,4,nh,f)!=(size_t)nh){ fclose(f); return 0; }
+    if(got!=4||!nh||fread(h,4,nh,f)!=(size_t)nh||h[2]<1||h[2]>64){ fclose(f); return 0; }
     lm_fseek64(f,0,SEEK_END); if(mb) *mb=lm_ftell64(f)/1048576.0; fclose(f);
     cfg_from_hdr(c,h,ver); return 1; }
 /* memory table + attention gates of a saved model (sidecars first, else the environment); returns 1 if .opt.ng decided */
@@ -8521,11 +8612,90 @@ static float default_lr_for(const Cfg*c){ float m=g_qlm_on?1.0f:g_muon?6.0f:24.0
 /* A new stage on a trained model (CPT/SFT) re-warms out of a cooled-down minimum: a small base model's CPT at 1.5e-4
  * blew up (gn 30 -> 400+ in 5k it, loss rising), 7.5e-5 held. Default to a third of the from-scratch peak. */
 #define LR_STAGE_MUL (1.0f/3.0f)
+/* Muon Newton-Schulz scratch as muon_alloc sizes it (fp32 A/B/T/X + row norms) plus the bf16 NS slot */
+static size_t mu_scratch_bytes(void){
+    if(!g_nmut){ Cfg pc=gC;      /* same physical-layer table muon_alloc builds; it rebuilds it identically */
+        if(gC.lp){ pc.L=gC.lp; pc.lp=0; for(int v=gC.L-1;v>=0;v--){ int l=gC.lmap[v]; pc.lt[l]=gC.lt[v]; pc.lE[l]=gC.lE[v]; pc.lF[l]=gC.lF[v]; } }
+        Off o; calc_offsets(&pc,&o); muon_build_table(&pc,&o); }
+    size_t A=0,X=0,B=1,H=0;
+    for(int i=0;i<g_nmut;i++){ MuT*t=&g_mut[i]; size_t p=t->m<t->n?t->m:t->n, a=(size_t)t->batch*p*p, x=(size_t)t->batch*t->m*t->n;
+        if(a>A) A=a; if(x>X) X=x; if((size_t)t->batch>B) B=t->batch; if(2*x+2*a>H) H=2*x+2*a; }
+    return (X+B)*4 + (g_mubf?H*2:(2*A+X)*4); }
+/* stock optimizer state, the basis QLM's savings are reported against: P + G fp32, m + v bf16, Muon momentum */
+static size_t opt_stock_bytes(size_t np){ return np*(4+4+2+2) + (g_muon?np*4:0); }
+/* optimizer state as cmd_train allocates it (its flags are set before auto_batch): QLM_FUSED keeps G for one
+ * layer (calc_goffsets), PSCRATCH P as float spans + one layer (calc_poffsets); QLM swaps m + v for its integer
+ * state (qlm_gpu_init's spans, QLM_BITS/QLM_GROUP/QLM_OPT) and never allocates Muon's momentum or scratch */
+static size_t opt_state_bytes(size_t np){
+    const Cfg*c=&gC; size_t D=c->D, KD=c->KD, F=c->F, E=c->n_exp>0?c->n_exp:1, r=c->n_exp>0?D*c->n_exp:0,
+        w=2*D*D+2*D*KD+3*E*D*F, hd=(size_t)c->V*D+D+(size_t)c->n_mtp*D*D, P=np*4, G=np*4, s=np*4;
+    if(g_fused&&!getenv("CUDALM_QLM_NOALIAS")) G=(hd+(getenv("CUDALM_QLM_NOREUSE")?(size_t)c->L:1)*(2*D+r+w))*4;
+    if(g_pscratch) P=(hd+(size_t)c->L*(2*D+r)+w)*4;
+    if(g_qlm_on){ const char*e; int bits=(e=getenv("QLM_BITS"))?atoi(e):4, gp=(e=getenv("QLM_GROUP"))?atoi(e):128,
+                      ad=!((e=getenv("QLM_OPT"))&&!strcmp(e,"qlion"));
+        if(gp<32) gp=32; if(gp>256) gp=256;
+        size_t nq=0, ng=0, PE=0;
+#define QS(n) do{ size_t n_=(n); nq+=n_; ng+=(n_+gp-1)/gp; }while(0)
+        for(int l=0;l<c->L;l++){ int t=lyT(c,l); if(lyA(c,l)) continue;
+            QS(D*D); QS(D*KD); QS(D*KD); QS(D*D);
+            if(t==2){ if(!PE) PE=lyE(c,l); continue; }
+            size_t W=t?(size_t)lyE(c,l)*F:(size_t)lyF(c,l); QS(W*D); QS(W*D); QS(W*D); }
+        if(PE) QS(3*PE*D*F);
+#undef QS
+        s=(bits<=4?(nq+1)/2:nq) + nq*(ad?3:2) + ng*4*(ad?3:2) + (np>nq?np-nq:0)*4;   /* digits, resid + int8 m/v, scales, float-span bf16 m/v */
+    } else if(g_muon) s+=np*4+mu_scratch_bytes();
+    return P+G+s; }
+/* VRAM allocated after ga_new on first use, so ga_bytes counts it: MoE scratch of the path training takes
+ * (ga_lz; the fp32 up also for in-process eval), bf16 expert weights/grad temps, merged inverse perm, FP8 MoE
+ * operands, pointer rings, z-loss lse, canon/VRES/router-pre buffers, FP8/bf16 head, FP8 operand scratch, BF16 FFN.
+ * Shared process-wide buffers are charged to every arena: an upper bound when several arenas coexist. */
+static size_t ga_xbytes(int N,int train){
+    int L=gC.L,D=gC.D,F=gC.F,V=gC.V; size_t ND=(size_t)N*D, b=0, fx=(size_t)ga_fx();
+    b+=(size_t)L*ND*4*(g_canA+g_canC);                                     /* cna/cnc */
+    if(train&&(g_canA||g_canC)&&!ga_full()) b+=ND*4;                       /* d2 */
+    if(train&&vres_on()) b+=(size_t)N*gC.KD*4;                            /* g_dv0 */
+    if(g_rpre) b+=(3*ND+(size_t)L*(ND+N)+D)*4;
+    if(train&&g_zl>0) b+=(size_t)L*N*4;
+    if(gC.n_exp>0){
+        int f8f=moef8(1), f8b=moef8(2), sb=g_moe_sb&&!f8f&&!f8b&&!g_fp16gemm&&!(D&3)&&!(F&3);
+        int bf=g_bfmoe&&!f8f&&!f8b&&!sb&&!g_fp16gemm&&!(D&1)&&!(F&1), t1=g_topk<=1&&(g_t1old||g_route_mode);
+        int Km=g_topk<1?1:g_topk; if(Km>gC.n_exp) Km=gC.n_exp;
+        size_t Np=moe_np(N), NFm=Np*F, Fp=(F+15)&~15, Em=0, dap=0, dgp=0, dup=0, bt=0, mv=0, wb=0; int pool=0;
+        b+=2*(size_t)MG_RING*3*MG_MAXP*sizeof(void*);
+        for(int l=0;l<L;l++){ if(!lyT(&gC,l)) continue;
+            size_t E=lyE(&gC,l), K=(g_topkL[l]>0&&g_topkL[l]<Km)?g_topkL[l]:Km, ew=3*E*D*F*2; if(K>E) K=E; if(E>Em) Em=E;
+            if(!train) continue;
+            if(t1||!bf){ dap=dap>NFm*4?dap:NFm*4; dgp=dup=NFm*4; continue; }
+            if(lyT(&gC,l)!=2||g_pscratch||!pool++) wb+=ew;                    /* bfm_slot: one cache for all pool layers */
+            if(g_moemrg&&K>1&&Np==(size_t)N&&L<=64&&g_gperm&&E<=256){
+                size_t need=K*NFm*2;
+#ifndef CUDALM_CPU
+                if(!g_moe_stash&&g_swb&&swf_ok(D,F,(int)E)) need=K*N*2*(size_t)((F+SW_BN-1)/SW_BN)*4;
+#endif
+                dap=dap>need?dap:need; bt=bt>ew?bt:ew; mv=(size_t)L*Km*N*4;
+            } else { dap=dap>NFm*2?dap:NFm*2; dgp=NFm*4; bt=bt>K*ew?bt:K*ew; }
+        }
+        if(train&&!ga_full()) b+=dap+dgp+dup+(!g_moe_stash&&!(g_moemrg&&Km>1)?NFm*4:0);   /* + lazy up */
+        b+=wb+bt+mv;
+        if(f8f||f8b) b+=ND+(size_t)N*Fp;
+        if(f8f) b+=Em*D*(2*F+Fp);
+        if(train&&f8b) b+=(size_t)N*Fp+Em*D*(F+2*Fp);
+    }
+    if(g_fp8gemm){                         /* operand scratch: held activation, A and B casts (estimate) */
+        size_t w=fx>(size_t)D?fx:(size_t)D;
+        b+=(g_f8hold?ND:0)+(size_t)N*w+(size_t)D*w;
+        if(train&&(g_fp8mask&3)==3&&!(D&15)&&!(V&15))                        /* head e8/e8t/q8 (+ bf16 fn rows) */
+            b+=2*(size_t)V*D+(size_t)g_chrows*V+(g_h16&&g_hbf&&!g_headw8?(size_t)g_chrows*D*2:0);
+    }
+    if(train&&g_bffn){ size_t w=0, s=ga_shw();                             /* bf16 weights per layer + fn/dout slots */
+        for(int l=0;l<L;l++){ size_t f=lyT(&gC,l)?s:(size_t)lyF(&gC,l); w+=3*(size_t)D*f*2; }
+        if(w) b+=w+2*ND*2; }
+    return b; }
 /* pick B so activations fit in the free VRAM (leaving room for P/G/M/V) */
 static int auto_batch(const Cfg*c,size_t np){
     const char*e=getenv("CUDALM_BATCH"); if(e){ int v=atoi(e); if(v>=1)return v; }
     size_t fr=0,tt=0; cudaMemGetInfo(&fr,&tt);
-    size_t state=opt_state_bytes(np);                 /* P + G fp32, m + v bf16 */
+    size_t state=opt_state_bytes(np);                 /* P + G fp32, m + v bf16, Muon */
     /* Reserve headroom for the DESKTOP, not just for us. This card also drives
      * the display: a browser or a Parsec session can claim several hundred MB
      * at any moment, and once WDDM runs out it pages GPU allocations over PCIe,
@@ -8541,8 +8711,10 @@ static int auto_batch(const Cfg*c,size_t np){
      * and must never cost a batch halving, which is worth far more. */
     int save=g_moe_stash; g_moe_stash=0;
     int B=32; for(;B>=1;B--){ if(ga_bytes(B*c->T,1)<=avail) break; }
-    g_moe_stash=save;
-    return B<1?1:B;
+    g_moe_stash=save; if(B<1) B=1;
+    printf("[cudalm] auto batch B=%d from free VRAM; the estimate can change between builds, so pin CUDALM_BATCH "
+           "(and CUDALM_MOE_STASH) to keep a resumed run's batch\n",B);
+    return B;
 }
 /* Called once B is fixed: keep the stash only if it fits in what is left. */
 static void moe_stash_decide(const Cfg*c,size_t np,int N){
@@ -8688,7 +8860,7 @@ static void lmeval_core(const char*tag,const float*P,const Off*o,GA*a,int*tokG,i
                 int kn; int*ki=tok_encode(tk,f[j],&kn); int L=1+cn+kn, s0=1+cn;
                 int*s=(int*)malloc(4*(size_t)L); s[0]=tk->eot; memcpy(s+1,ci,4*(size_t)cn); memcpy(s+s0,ki,4*(size_t)kn); free(ki);
                 if(L>Tm+1){ int d=L-(Tm+1); memmove(s,s+d,4*(size_t)(Tm+1)); L-=d; s0-=d; trunc++; if(s0<1) s0=1; }
-                sq[nq]=s; ln[nq]=L; st[nq]=s0; by[nq]=(int)strlen(f[j]); if(L>maxl) maxl=L; nq++; }
+                sq[nq]=s; ln[nq]=L; st[nq]=s0; by[nq]=strlen(f[j])>0?(int)strlen(f[j]):1; if(L>maxl) maxl=L; nq++; }
             free(ci); ni++;
         }
         free(fb);
@@ -8848,6 +9020,8 @@ static double train_bench(const char*mpath,int it,double ep){
         g_tb.a->tr=0; g_moe_train=0; g_fp8gemm=0; g_nkeep=0;    /* the same paths as cudalm lmeval */
         LeRes R; lmeval_core(mpath,g_tb.P,g_tb.o,g_tb.a,g_tb.tokG,g_tb.tgtG,g_tb.N,g_tb.tk,tl,nn&&*nn?atoi(nn):0,Tm,1,&R);
         gC=sc; g_tb.a->tr=str; g_moe_train=smt; g_fp8gemm=sf8; g_nkeep=snk;
+        { cudaError_t be=cudaGetLastError();   /* report and clear, so the next training step's check does not blame itself */
+          if(be!=cudaSuccess) fprintf(stderr,"[bench] kernel launch error: %s - bench numbers invalid\n",cudaGetErrorString(be)); }
         lm_setenv("CUDALM_LMEVAL_ITEMS",NULL);
         for(int i=0;i<R.ns;i++) le_pick(R.sum[i],res,sizeof res,&lo);
         ix=R.ix; mi=R.mi; goto done; }
@@ -9002,10 +9176,11 @@ static void cmd_train(int argc,char**argv){
         printf("[deep] block: %d layers (%d unique x %d) d=%d F=%d H=%d KV=%d, reads after layer %d, adds into layer %d input, %.2fM params\n",
                c.dL,c.dU,c.dL/c.dU,c.dd,c.dF,c.dH,c.dKV,c.dr,c.dw,dn/1e6); }
     ngram_setup(&c);
-    { MemCfg m; mem_live(&m); side_write(mpath,&m); }
-    if(g_ngram_on) ngram_load(optpath);
-    if(g_eg_on) engram_load(optpath);
-    t1_load(optpath);
+    /* sidecar states: checked against start_iter once the optimizer state is read (below) */
+    int sc_ng=-1,sc_eg=-1;
+    if(g_ngram_on) sc_ng=ngram_load(optpath);
+    if(g_eg_on) sc_eg=engram_load(optpath);
+    int sc_t1=t1_load(optpath);
     /* after the ngram/engram tables exist, so the free VRAM auto_batch reads already excludes them */
     int B=auto_batch(&c,np); int N=B*c.T;
     moe_stash_decide(&c,np,N);
@@ -9045,7 +9220,7 @@ static void cmd_train(int argc,char**argv){
     ck(cudaMemset(M,0,mvn*2),"zero M"); ck(cudaMemset(Vv,0,mvn*2),"zero V");
     int start_iter=0;
     if(!g_qlm_on){
-      bf16*mh=(bf16*)calloc(np,2),*vh=(bf16*)calloc(np,2); start_iter=opt_load(optpath,mh,vh,np);
+      bf16*mh=(bf16*)calloc(np,2),*vh=(bf16*)calloc(np,2); start_iter=opt_load(optpath,mh,vh,np,c.lp?loop_xn(&c):0);
       if(start_iter>0){ ck(cudaMemcpy(M,mh,np*2,cudaMemcpyHostToDevice),"M h2d"); ck(cudaMemcpy(Vv,vh,np*2,cudaMemcpyHostToDevice),"V h2d");
                         mu_load(optpath,np,start_iter); }
       free(mh);free(vh); }
@@ -9084,8 +9259,8 @@ static void cmd_train(int argc,char**argv){
         double qtot = qlm_total_bytes(&QQ) - (g_pscratch ? ((double)np*4.0-(double)g_psize*4.0) : 0.0);
         printf("[qlm] TOTAL %.2f B/param (%.2f GB) vs stock %.2f B/param (%.2f GB) = %.0f%% of stock\n",
                qtot/(double)np, qtot/1e9,
-               (double)opt_state_bytes(np)/(double)np, opt_state_bytes(np)/1e9,
-               100.0*qtot/(double)opt_state_bytes(np));
+               (double)opt_stock_bytes(np)/(double)np, opt_stock_bytes(np)/1e9,
+               100.0*qtot/(double)opt_stock_bytes(np));
         if(g_fused){
             double tot = qlm_total_bytes(&QQ)-(double)np*4.0+(double)g_gsize*4.0
                        - (g_pscratch ? ((double)np*4.0-(double)g_psize*4.0) : 0.0);
@@ -9093,11 +9268,28 @@ static void cmd_train(int argc,char**argv){
                    "      -> total %.2f B/param = %.0f%% of stock. Clipping uses the PREVIOUS\n"
                    "      step's grad norm -- a real change to the update.\n",
                    g_gsize*4.0/1e9, np*4.0/1e9, tot/(double)np,
-                   100.0*tot/(double)opt_state_bytes(np));
+                   100.0*tot/(double)opt_stock_bytes(np));
         } else
             printf("[qlm] (rendered fp32 P + fp32 G are 8 of those bytes; CUDALM_QLM_FUSED=1\n"
                    "      removes the G half)\n");
     }
+    /* a resumed model whose sidecar is missing or unreadable would silently restart that state from init */
+    if(start_iter>0){ char sx[1200]; snprintf(sx,sizeof sx,"%s.x1",optpath); const char*sm[4]; int nm=0;
+        if(!sc_ng) sm[nm++]=".ng (n-gram table)";
+        if(!sc_eg) sm[nm++]=".ng (engram table)";
+        if(sc_t1<0||(!sc_t1&&(g_attg||(g_ngram_on&&g_ng_gate)))) sm[nm++]=".t1 (attention / n-gram gates, router bias)";
+        else if(!sc_t1&&NSPARSE(&c)&&g_mbias_u>0) printf("[resume] no %s.t1: the router bias starts at 0\n",optpath);
+        if(g_xn&&!lm_exists(sx)) sm[nm++]=".x1 (canon / shared expert)";
+        for(int i=0;i<nm;i++) fprintf(stderr,"[resume] %s%s is missing or unreadable, but the model is at iter %d\n",optpath,sm[i],start_iter);
+        if(nm&&!env_i("CUDALM_SIDECAR_RESET",0)){
+            fprintf(stderr,"[resume] refusing to restart that state from init: restore the file(s), turn the feature off if the model\n"
+                           "  never had it (e.g. CUDALM_NGRAM=0), or set CUDALM_SIDECAR_RESET=1 to start it fresh (adds it to a trained model)\n"); exit(1); }
+        if(nm) printf("[resume] CUDALM_SIDECAR_RESET=1: the state above starts from init\n");
+        int si[3]={sc_ng,sc_eg,sc_t1}; const char*sn[3]={".ng",".ng",".t1"};
+        for(int i=0;i<3;i++) if(si[i]>1&&si[i]!=start_iter)
+            printf("[resume] WARNING: %s%s is from iter %d, the optimizer state from iter %d\n",optpath,sn[i],si[i],start_iter); }
+    else if(sc_ng>1||sc_eg>1||sc_t1>1) printf("[resume] WARNING: trained sidecar state was loaded from %s.* but the optimizer state is at iter 0\n",optpath);
+    { MemCfg m; mem_live(&m); side_write(mpath,&m); }   /* after the resume checks: a refused run leaves .env alone */
     rope_tables(&c);
     GA*a=ga_new(N,1); a->tr=1; int*tokG=(int*)dmalloc((size_t)N*4),*tgtG=(int*)dmalloc((size_t)N*4);
     { const char*e=getenv("CUDALM_BENCH_EVERY");   /* a fresh model has no tokenizer; dtk can't encode (no rank[]) */
@@ -9124,15 +9316,36 @@ static void cmd_train(int argc,char**argv){
     char runp[1200]; snprintf(runp,sizeof runp,"%s.run",mpath); int pin_iters=0, run_note=0;
     { const char*e=getenv("CUDALM_ITERS"); if(e){ int v=atoi(e); if(v>0){ iters=v; pin_iters=1; } } }
     int stage_n=iters>0?iters:1;
+    /* .run line 2 (older files lack it): batch, accum and the sampler's window offset woff, so a resume with
+     * another batch or CUDALM_ACCUM continues at the window where the stage stopped (window = woff + samples) */
+    long long woff=0;
     if(!pin_iters&&start_iter>0){
-        int rs=-1,re=-1; long long rn=-1; char rd[1100]={0}; FILE*rf=fopen(runp,"r");
-        if(rf){ if(fscanf(rf,"start=%d end=%d tokens=%lld corpus=%1099[^\n]",&rs,&re,&rn,rd)!=4) rs=-1; fclose(rf); }
-        if(rs>=0&&re>start_iter&&rn==(long long)ntr&&!strcmp(rd,ddir)){ g_stage0=rs; iters=re; run_note=1; }
+        int rs=-1,re=-1,rb=-1,ra=-1; long long rn=-1,rw=0; char rd[1100]={0}; FILE*rf=fopen(runp,"r");
+        if(rf){ if(fscanf(rf,"start=%d end=%d tokens=%lld corpus=%1099[^\n]",&rs,&re,&rn,rd)!=4) rs=-1;
+                else if(fscanf(rf," batch=%d accum=%d woff=%lld",&rb,&ra,&rw)<2) rb=-1; fclose(rf); }
+        if(rs>=0&&re>start_iter&&rn==(long long)ntr&&!strcmp(rd,ddir)){ g_stage0=rs; iters=re; run_note=1;
+            if(rb<=0){   /* pre-22z .run: the stage's batch is in status.json (tokens_per_iter = B*T, accum not recorded) */
+                char sp[1200],sb[4096]; snprintf(sp,sizeof sp,"%s.status.json",mpath); FILE*sf=fopen(sp,"r"); const char*q=0;
+                if(sf){ size_t n=fread(sb,1,sizeof sb-1,sf); sb[n]=0; fclose(sf); q=strstr(sb,"\"tokens_per_iter\":"); }
+                if(q&&(rb=atoi(q+18)/c.T)>0) ra=acc;
+                else if(!getenv("CUDALM_BATCH")&&!env_i("CUDALM_RESUME_ANY",0)){
+                    fprintf(stderr,"[resume] %s has no batch record: pin CUDALM_BATCH to the stage's batch or set CUDALM_RESUME_ANY=1\n",runp); exit(1); } }
+            if(rb>0){ const char*e=getenv("CUDALM_PERM_BASE"); long long sd=start_iter-(e?atoi(e):g_stage0), nb=(long long)B*acc, ob=(long long)rb*ra;
+                woff=rw;
+                if(ob!=nb&&sd>=0){ woff=rw+sd*(ob-nb);
+                    printf("[resume] WARNING: the stage ran batch %d x accum %d, this run has %d x %d: the sampler continues where it stopped\n"
+                           "  (window offset %lld); the stage still ends at iter %d, so it covers a different number of tokens than planned\n",rb,ra,B,acc,woff,re); }
+                else if(ob!=nb){
+                    if(!env_i("CUDALM_RESUME_ANY",0)){
+                        fprintf(stderr,"[resume] the stage ran batch %d x accum %d, this run has %d x %d, and the sampler base is past iter %d:\n"
+                                       "  cannot continue the data order. Pin CUDALM_BATCH / CUDALM_ACCUM to the old values or set CUDALM_RESUME_ANY=1\n",rb,ra,B,acc,start_iter); exit(1); }
+                    printf("[resume] WARNING: batch %d x accum %d differs from the stage's %d x %d: data windows shift (CUDALM_RESUME_ANY=1)\n",B,acc,rb,ra); }
+                else if(rb!=B) printf("[resume] note: batch %d x accum %d instead of the stage's %d x %d (same sequences per step, same data order)\n",B,acc,rb,ra); } }
         else { if(rs>=0&&re>start_iter) printf("[cudalm train] note: the stage on %s stopped at iter %d of %d; starting a new stage on this corpus instead\n",rd,start_iter,re);
                g_stage0=start_iter; iters=start_iter+stage_n; run_note=2; }
     }
     if(iters<1)iters=1; if(iters<start_iter)iters=start_iter;
-    if(!pin_iters){ FILE*rf=fopen(runp,"w"); if(rf){ fprintf(rf,"start=%d end=%d tokens=%lld corpus=%s\n",g_stage0,iters,(long long)ntr,ddir); fclose(rf); } }
+    if(!pin_iters){ FILE*rf=fopen(runp,"w"); if(rf){ fprintf(rf,"start=%d end=%d tokens=%lld corpus=%s\nbatch=%d accum=%d woff=%lld\n",g_stage0,iters,(long long)ntr,ddir,B,acc,woff); fclose(rf); } }
     /* Checkpoint cadence = how much work a hang costs vs disk wear (a 200M-total model writes
      * ~1.6 GB per save). Since 22d: by wall clock, CUDALM_SAVE_MIN (default 30) minutes, plus a
      * save at every keep snapshot and bench. CUDALM_SAVE_EVERY=N (steps) or SAVE_MIN=0 = old step cadence. */
@@ -9232,7 +9445,7 @@ static void cmd_train(int argc,char**argv){
         pm.T=c.T; pm.nw=(ntr-2)/(size_t)c.T; pm.epoch=-1;
         if(pm.nw<1 || pm.nw>0xFFFFFFFFULL){ fprintf(stderr,"[sampler] bad window count %zu\n",pm.nw); exit(1); }
         pm.perm=(uint32_t*)malloc(pm.nw*4);
-        size_t first=(size_t)(start_iter>perm_base?start_iter-perm_base:0)*(size_t)B*acc;
+        size_t first=(size_t)(start_iter>perm_base?start_iter-perm_base:0)*(size_t)B*acc+(size_t)woff;
         pm_start(&pm,first);
         printf("[sampler] perm: %zu windows of %d (%.1f MB), base iter %d, resuming at window %zu of epoch %lld (%.2f ep left in run)\n",
                pm.nw,c.T,pm.nw*4/1e6,perm_base,first%pm.nw,pm.epoch,
@@ -9262,7 +9475,7 @@ static void cmd_train(int argc,char**argv){
     int bsub=0;   /* micro-batch j of a CUDALM_ACCUM step: windows ((it-base)*acc+j)*B+i = one batch of acc*B, in order */
     auto build=[&](int it,int*tok,int*tgt)->int{
         size_t span=(size_t)c.T+2;
-        for(int i=0;i<B;i++){ size_t st=perm_on ? pm_start(&pm,((size_t)(it-perm_base)*acc+bsub)*(size_t)B+(size_t)i)
+        for(int i=0;i<B;i++){ size_t st=perm_on ? pm_start(&pm,((size_t)(it-perm_base)*acc+bsub)*(size_t)B+(size_t)i+(size_t)woff)
                                              : (size_t)(urand64()%(uint64_t)(ntr-span));
             if(trw){ if(!wst) wst=(size_t*)malloc(sizeof(size_t)*B); wst[i]=st; }
             for(int j=0;j<c.T;j++){ int r=i*c.T+j; tok[r]=tr[st+j]; tgt[r]=tr[st+j+1]; }
@@ -9300,8 +9513,8 @@ static void cmd_train(int argc,char**argv){
         if(g_ngram_on&&g_ng_q4fold){ ngram_ensure(N*acc);   /* touched-group map over all k*N positions */
             g_acc_key=(int*)dmalloc((size_t)N*acc*4); g_acc_dbuf=(float*)dmalloc((size_t)N*acc*g_ng_De*4); }
         /* per-micro-batch MoE balance terms: the aux loss is normalised per micro-batch and the aux-free bias steps
-         * once per forward, so both get 1/k to keep their per-step strength */
-        g_moe_aux/=acc; g_moe_auxL/=acc; g_mbias_u/=acc;
+         * once per forward, so both get 1/k to keep their per-step strength; the router z-loss is 1/N per micro-batch too */
+        g_moe_aux/=acc; g_moe_auxL/=acc; g_mbias_u/=acc; g_zl/=acc;
         g_acc_k=acc; }
     uint16_t*lv=NULL; size_t nlv=0,*lvst=NULL,lsz=0; uint8_t*lsnap=NULL,*lgood=NULL; int lgood_ok=0;
     char lrsp[1200]; snprintf(lrsp,sizeof lrsp,"%s.lrs",optpath);
@@ -9399,7 +9612,7 @@ static void cmd_train(int argc,char**argv){
     int lrand=c.lp&&env_i("CUDALM_LOOP_RAND",0)?loop_kmax(&c):0;
     if(lrand) printf("[loop] random depth: 1..%d passes per step (seeded per iter)\n",lrand);
     if(lrand&&lrs_on){ printf("[lrs] off with CUDALM_LOOP_RAND\n"); lrs_on=0; }
-    st_init(mpath,name,ddir,start_iter,iters,N,g_wsd?(g_stage_kind==1?"stable":g_stage_kind==2?"decay":"wsd"):"cosine");
+    st_init(mpath,name,ddir,start_iter,iters,N*acc,g_wsd?(g_stage_kind==1?"stable":g_stage_kind==2?"decay":"wsd"):"cosine");
     for(int it=start_iter; it<iters; it++){
         if(lrs_on&&it>=(int)warmup&&(lrs_first||it%lrs_every==0)){ lrs_first=0; int sk=lrs_probe(it);
             if(sk){ if(save_every&&(it+sk-1)/save_every>(it-1)/save_every) save_due=1; it+=sk-1; continue; } }
@@ -9445,6 +9658,7 @@ static void cmd_train(int argc,char**argv){
             if(!g_fused) nan_where(P,G,&o,np);
             if(nskip>=20){ printf("[nan] %d non-finite steps in a row - aborting, last ckpt is intact\n",nskip); fflush(stdout); st_write("nan-abort"); exit(3); }
         }
+        ck(cudaGetLastError(),"[train] kernel launch in this step");   /* launch errors only: no sync */
         if(it%20==0){ ck(cudaDeviceSynchronize(),"sync");
             ck(cudaMemcpy(lossh,a->lossb,(size_t)N*4,cudaMemcpyDeviceToHost),"loss d2h");
             /* masked positions carry loss 0, so divide by what actually counted */
@@ -9455,7 +9669,7 @@ static void cmd_train(int argc,char**argv){
             /* trainable fraction: the one number that shows masking is doing
              * something sane. ~100% means no chat data in the window (all prose);
              * near 0% would mean the markers are not matching at all. */
-            if(g_zl>0) printf(" | zl %.4f", zl_value(N));
+            if(g_zl>0) printf(" | zl %.4f", zl_value(N)*acc);   /* per-token value (g_zl was divided by acc) */
             if(mask_on) printf(" | train %.0f%%", 100.0*ntrain/NS);
 #ifndef CUDALM_CPU
             if(g_tokw==2){ float o[2]={0,0},z[2]={0,0}; cudaMemcpyFromSymbol(o,d_opd,8); cudaMemcpyToSymbol(d_opd,z,8);
@@ -10830,6 +11044,7 @@ static int cmd_qlmcheck(int argc,char**argv){
 }
 
 static void cmd_selftest(void){
+    if(!getenv("CUDALM_SEED")) g_rng=1;   /* fixed inputs: the FD checks must not depend on the clock */
     Cfg c; preset("m1",&c); gC=c; cuda_init();
     setvbuf(stdout,NULL,_IONBF,0);     /* a crash must not swallow the last checks */
     int ok=1;
@@ -10866,8 +11081,11 @@ static void cmd_selftest(void){
      * Reports rel-err AND norm ratio ||out||/||ref|| vs a CPU double reference.
      * A mis-scaled dequant -> ratio != 1; pure E4M3 rounding -> ratio~1, err ~few%. */
 #ifndef CUDALM_CPU
+#if !CA_FP8
+    printf("  FP8 GEMM checks skipped (this build has no FP8 path; sm_89+ only)\n");
+#else
     { int M=64,K=384,N=512;
-      int sf8=g_fp8gemm, sf16=g_fp16gemm;
+      int sf8=g_fp8gemm, sf16=g_fp16gemm, sfm=g_fp8mask; g_fp8mask=7;   /* all three FP8 kinds (g_atb runs FP8 for the head with CUDALM_HEAD_W8) */
       if(!LT){ ckb((cublasStatus_t)cublasLtCreate(&LT),"cublasLtCreate");
                g_fp8wscap=32ull<<20; ck(cudaMalloc(&g_fp8ws,g_fp8wscap),"fp8 ws");
                ck(cudaMalloc((void**)&g_fp8sc,6*sizeof(float)),"fp8 scale buf"); }
@@ -10880,8 +11098,10 @@ static void cmd_selftest(void){
       cudaMemcpy(dA,A,(size_t)M*K*4,cudaMemcpyHostToDevice);
       cudaMemcpy(dB,Bm,(size_t)K*N*4,cudaMemcpyHostToDevice);
       cudaMemcpy(dBt,Bt,(size_t)N*K*4,cudaMemcpyHostToDevice);
+      /* E4M3 rounding of both operands gives ~3-4% rel-err with ratio ~1.001 */
       #define NRAT(g,r,n) do{ double gg=0,rr=0; for(size_t _i=0;_i<(size_t)(n);_i++){gg+=(double)(g)[_i]*(g)[_i]; rr+=(double)(r)[_i]*(r)[_i];} \
-          printf("  %-24s rel-err %.3e  ratio %.4f\n",(g==Cg?curlbl:curlbl),relerr((g),(r),(size_t)(n)), rr>0?sqrt(gg/rr):0.0); }while(0)
+          float e_=relerr((g),(r),(size_t)(n)); double q_=rr>0?sqrt(gg/rr):0.0; int p_=e_<=0.08f&&fabs(q_-1.0)<=0.03; \
+          printf("  %-24s rel-err %.3e  ratio %.4f  %s\n",curlbl,e_,q_,p_?"OK":"FAIL"); ok&=p_; }while(0)
       const char*curlbl;
       /* g_ab  C[M,N]=A@B */
       for(int i=0;i<M;i++)for(int j=0;j<N;j++){ double s=0; for(int k=0;k<K;k++)s+=A[i*K+k]*Bm[k*N+j]; Cr[i*N+j]=(float)s; }
@@ -10908,10 +11128,11 @@ static void cmd_selftest(void){
         ok &= check("FP8 delayed scale == exact",relerr(C2,Cg,(size_t)M*N),1e-6f);
         g_ds_on=on0; free(C2); }
       #undef NRAT
-      g_fp8gemm=sf8; g_fp16gemm=sf16;
+      g_fp8gemm=sf8; g_fp16gemm=sf16; g_fp8mask=sfm;
       free(A);free(Bm);free(Bt);free(Cr);free(Cg);
       cudaFree(dA);cudaFree(dB);cudaFree(dBt);cudaFree(dC);
     }
+#endif
 #endif
     /* ---- rmsnorm ---- */
     { int N=37,D=128; float*X=(float*)malloc((size_t)N*D*4),*g=(float*)malloc((size_t)D*4);
@@ -11688,7 +11909,9 @@ int main(int argc,char**argv){
     if(argc>1 && !strcmp(argv[1],"monitor")){ cmd_monitor(argc,argv); return 0; }   /* before side_apply: argv[2] is a flag */
     if(argc>1 && !strcmp(argv[1],"remote")) return cmd_remote(argc,argv);
     if(getenv("LMTUI_CHILD")) setvbuf(stdout,NULL,_IONBF,0);     /* the TUI pipes our output: keep it live */
-    if(argc>2 && strcmp(argv[1],"new") && strcmp(argv[1],"bench") && strcmp(argv[1],"data")) side_apply(argv[2]);   /* before any env is read */
+    if(argc>2 && strcmp(argv[1],"new") && strcmp(argv[1],"bench") && strcmp(argv[1],"data") && strcmp(argv[1],"lmeval-vs")){   /* before any env is read */
+        int io=!strcmp(argv[1],"avg")||!strcmp(argv[1],"ngfold");   /* argv[2] is their output: the input model's config applies */
+        if(!io||argc>3) side_apply(argv[io?3:2]); }
     if(argc>2 && env_i("CUDALM_DEEP",0)>0){ static const char*no[]={"grow","quantize","gguf","hf","logits","lens","lens-tune","ngfold","avg","kdcache","decheck",0};
         for(int i=0;no[i];i++) if(!strcmp(argv[1],no[i])){ fprintf(stderr,"%s: not supported for a CUDALM_DEEP model yet\n",no[i]); return 1; } }
     if(argc>1 && !strcmp(argv[1],"data")) return cmd_data(argc,argv);
@@ -11768,8 +11991,8 @@ int main(int argc,char**argv){
       const char*mm=getenv("CUDALM_MUON_MOM"); if(mm){ float v=(float)atof(mm); if(v>=0&&v<1) g_muon_mom=v; }
       const char*ml=getenv("CUDALM_MUON_LRMUL"); if(ml){ float v=(float)atof(ml); if(v>0) g_muon_lrmul=v; }
       const char*mns=getenv("CUDALM_MUON_NS"); if(mns){ int v=atoi(mns); if(v>=1&&v<=20) g_muon_ns=v; }
-      g_mubf=env_i("CUDALM_MUON_BF16",g_mubf);
 #ifndef CUDALM_CPU
+      g_mubf=env_i("CUDALM_MUON_BF16",g_mubf);   /* CPU build: fp32 NS only (bf16 NS is a stub) */
       g_swf=env_i("CUDALM_SWF",g_swf); g_swb=env_i("CUDALM_SWB",g_swb); g_fa32=env_i("CUDALM_FA32",g_fa32);
 #endif
       }

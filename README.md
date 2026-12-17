@@ -471,6 +471,10 @@ python export\hfpub.py <model> <user/repo> --recipe <recipe.json> [--name N] [--
 - **Gradient accumulation:** `CUDALM_ACCUM=k` runs k micro-batches of `CUDALM_BATCH` per optimizer step: the same
   update as one batch of k×B, for models whose batch doesn't fit (e.g. looped ones). It is pinned in
   `<model>.bin.env`; keep it fixed within a stage, since steps per epoch depend on it.
+- **Resume checks:** resuming a model past iter 0 refuses a missing or short sidecar (`.ng`, `.t1`, `.x1`) or a
+  wrong-size optimizer state rather than restarting that state from init (`CUDALM_SIDECAR_RESET=1`,
+  `CUDALM_OPT_PARTIAL=1` override), and continues a stage's data order when the batch or accum changed
+  (`CUDALM_RESUME_ANY=1` accepts a shifted order when it cannot).
 - **Optimizer knobs:** `CUDALM_B1` (0.9), `CUDALM_B2` (0.99; 0.95 with QLM), `CUDALM_WD` (0.1, AdamW, Muon and QLM),
   `CUDALM_LR_MIN` (0.1: end of the WSD/cosine decay as a fraction of peak). In the sweep, B2 0.98/0.99, WD 0.05/0.2
   and LR_MIN 0 all landed within 0.011 of the defaults.
